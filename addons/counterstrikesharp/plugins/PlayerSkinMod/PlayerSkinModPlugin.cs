@@ -1,16 +1,14 @@
 using System.Drawing;
-using System.Linq;
-using System.Text.Json;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Core.Attributes.Registration;
+using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Memory;
 using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
-using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Utils;
 using Microsoft.Extensions.Logging;
-using PlayerSkinMod.Models;
 using PlayerSkinMod.Data;
+using PlayerSkinMod.Models;
 using PlayerSkinMod.Services;
 
 namespace PlayerSkinMod;
@@ -18,78 +16,64 @@ namespace PlayerSkinMod;
 public class PlayerSkinModPlugin : BasePlugin
 {
     public override string ModuleName        => "PlayerSkinMod";
-    public override string ModuleVersion     => "1.8.4";
-    public override string ModuleAuthor      => "CS2-Skin-local-mod";
-    public override string ModuleDescription => "Allow players to customize weapon skins, knives, gloves, agent models, music kits locally";
+    public override string ModuleVersion     => "2.0.0";
+    public override string ModuleAuthor      => "CS2-Skin-Forge";
+    public override string ModuleDescription => "Customize weapon skins, knives, gloves, agents, music kits, stickers, charms, and collectible pins locally";
 
     private readonly Random _rng = new();
     private readonly Dictionary<int, PlayerLoadout> _playerLoadouts = new();
     private readonly Dictionary<int, string> _playerModels = new();
+    private readonly HashSet<(ushort DefIndex, int Paint)> _legacyPaints = new();
+    private readonly Dictionary<(int Slot, ushort DefIndex), int> _playerGunPaints = new();
 
-    private bool _handling = false;
+    private bool _handlingMvp;
     private MemoryFunctionVoid<nint, string, float>? _setAttrByName;
+    private MemoryFunctionVoid<nint, nint>? _updateItemView;
     private FileSystemWatcher? _loadoutWatcher;
     private long _lastReloadTicks;
-
-    // Loadout file path - will be set in Load()
     private string _loadoutFilePath = "";
-
-    // Legacy paint detection
-    private readonly HashSet<(ushort DefIndex, int Paint)> _legacyPaints = new();
-
-    // Gun paint cache per (player slot, weapon defindex)
-    private readonly Dictionary<(int Slot, ushort DefIndex), int> _playerGunPaints = new();
 
     public override void Load(bool hotReload)
     {
-        var loadedLegacy = LoadoutService.LoadLegacyPaints(ModuleDirectory, Logger);
         _legacyPaints.Clear();
-        foreach (var p in loadedLegacy) _legacyPaints.Add(p);
+        foreach (var p in LoadoutService.LoadLegacyPaints(ModuleDirectory, Logger))
+            _legacyPaints.Add(p);
 
-        // Set up loadout file path - store in the plugin directory
         _loadoutFilePath = Path.Combine(ModuleDirectory, "player_loadout.json");
-        Logger.LogInformation($"[PlayerSkinMod] Loadout file path: {_loadoutFilePath}");
-        Logger.LogInformation($"[PlayerSkinMod] File exists: {File.Exists(_loadoutFilePath)}");
-        Logger.LogInformation($"[PlayerSkinMod] Plugin directory: {ModuleDirectory}");
+        Logger.LogInformation($"[PlayerSkinMod] Loadout path: {_loadoutFilePath} (exists={File.Exists(_loadoutFilePath)})");
 
-        // Load any saved loadout from the panel
         LoadoutService.LoadFromFile(_loadoutFilePath, _playerLoadouts, Logger);
-        Logger.LogInformation($"[PlayerSkinMod] Loaded loadouts: {_playerLoadouts.Count} entries");
 
-        // Set up a file watcher to reload when the panel saves a new loadout
         try
         {
             _loadoutWatcher = new FileSystemWatcher(ModuleDirectory, "player_loadout.json")
             {
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.CreationTime,
-                EnableRaisingEvents = true
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.CreationTime | NotifyFilters.Size,
+                EnableRaisingEvents = true,
             };
             _loadoutWatcher.Changed += (_, _) => OnLoadoutFileChanged();
             _loadoutWatcher.Created += (_, _) => OnLoadoutFileChanged();
         }
         catch (Exception ex)
         {
-            Logger.LogWarning($"[PlayerSkinMod] Could not set up file watcher: {ex.Message}");
+            Logger.LogWarning($"[PlayerSkinMod] Could not start file watcher: {ex.Message}");
         }
 
-        // Attribute setter: every paint/sticker/keychain write goes through it.
-        // If it cannot be resolved the plugin must not invoke it (the handle
-        // would be null and the call would throw on every weapon), so the
-        // factory returns null and the skin paths stay disabled.
         _setAttrByName = WeaponService.CreateSetAttributeFunction(Logger);
+        _updateItemView = WeaponService.CreateUpdateItemViewFunction(Logger);
+
         if (_setAttrByName == null)
         {
             Logger.LogError(
-                "[PlayerSkinMod] Could not resolve CAttributeList::SetOrAddAttributeValueByName in the server binary. " +
-                "Weapon skins, gloves, stickers, keychains and knife paints are DISABLED. " +
-                "The game binary changed since this build. Update PlayerSkinMod.");
+                "[PlayerSkinMod] Could not resolve CAttributeList::SetOrAddAttributeValueByName. " +
+                "Weapon skins, gloves, stickers, keychains and knife paints are DISABLED until updated.");
         }
 
         RegisterListener<Listeners.OnMapStart>(_ =>
         {
             _playerModels.Clear();
             foreach (var m in StaticData.CtModels) Server.PrecacheModel(m);
-            foreach (var m in StaticData.TModels)  Server.PrecacheModel(m);
+            foreach (var m in StaticData.TModels) Server.PrecacheModel(m);
         });
 
         RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
@@ -100,12 +84,12 @@ public class PlayerSkinModPlugin : BasePlugin
 
         VirtualFunctions.GiveNamedItemFunc.Hook(OnGiveNamedItemPost, HookMode.Post);
 
-        // Register commands for players to customize their loadout
-        AddCommand("skin_menu", "Open skin customization menu", OnSkinMenuCommand);
+        AddCommand("skin_menu", "Reload loadout from CS2 Skin Forge and apply immediately", OnSkinReloadCommand);
+        AddCommand("skin_reload", "Reload loadout from CS2 Skin Forge and apply immediately", OnSkinReloadCommand);
         AddCommand("skin_random", "Enable random skin mode", OnSkinRandomCommand);
         AddCommand("skin_reset", "Reset all skins to default", OnSkinResetCommand);
 
-        Logger.LogInformation("[PlayerSkinMod] Plugin loaded successfully");
+        Logger.LogInformation($"[PlayerSkinMod] v{ModuleVersion} loaded ({_playerLoadouts.Count} slot(s))");
     }
 
     public override void Unload(bool hotReload)
@@ -115,66 +99,83 @@ public class PlayerSkinModPlugin : BasePlugin
         VirtualFunctions.GiveNamedItemFunc.Unhook(OnGiveNamedItemPost, HookMode.Post);
     }
 
-    /// <summary>
-    /// Handle a change of player_loadout.json. Runs on a FileSystemWatcher
-    /// thread pool thread, so the actual reload is marshaled onto the game
-    /// thread via Server.NextFrame — _playerLoadouts is read by game event
-    /// handlers and must never be mutated concurrently.
-    /// </summary>
     private void OnLoadoutFileChanged()
     {
-        // FileSystemWatcher fires several events per save — debounce.
         var nowTicks = DateTime.UtcNow.Ticks;
-        var last = System.Threading.Interlocked.Read(ref _lastReloadTicks);
+        var last = Interlocked.Read(ref _lastReloadTicks);
         if (nowTicks - last < TimeSpan.FromMilliseconds(200).Ticks) return;
-        System.Threading.Interlocked.Exchange(ref _lastReloadTicks, nowTicks);
+        Interlocked.Exchange(ref _lastReloadTicks, nowTicks);
 
-        // Small delay so the panel finishes writing the file.
-        System.Threading.Thread.Sleep(100);
+        Thread.Sleep(100);
 
         Server.NextFrame(() =>
         {
             LoadoutService.LoadFromFile(_loadoutFilePath, _playerLoadouts, Logger);
-            _playerModels.Clear();    // Clear cached models so agent changes take effect
-            _playerGunPaints.Clear(); // Clear cached weapon paints so changes take effect
-            Logger.LogInformation("[PlayerSkinMod] Loadout file changed, reloaded");
+            _playerModels.Clear();
+            _playerGunPaints.Clear();
+            Logger.LogInformation("[PlayerSkinMod] Loadout reloaded from disk; hot-applying to live players");
+
+            foreach (var player in Utilities.GetPlayers())
+            {
+                if (!IsValidHumanPlayer(player)) continue;
+                player.PrintToChat(" \x04[CS2 Skin Forge]\x01 Loadout synced and applied!");
+                if (player.PawnIsAlive && player.PlayerPawn?.Value is { IsValid: true } pawn)
+                {
+                    ApplyPlayerCosmetics(player, pawn, liveHotReload: true);
+                }
+            }
         });
     }
 
-    // Command handlers
-    private void OnSkinMenuCommand(CCSPlayerController? player, CommandInfo command)
-    {
-        if (player == null || !player.IsValid) return;
-        // Reload loadout from file in case panel saved while in-game
-        LoadoutService.LoadFromFile(_loadoutFilePath, _playerLoadouts, Logger);
+    private static bool IsValidHumanPlayer(CCSPlayerController? player) =>
+        player != null && player.IsValid && !player.IsBot && !player.IsHLTV;
 
-        // Diagnostic info
+    private void OnSkinReloadCommand(CCSPlayerController? player, CommandInfo command)
+    {
+        if (!IsValidHumanPlayer(player)) return;
+
+        LoadoutService.LoadFromFile(_loadoutFilePath, _playerLoadouts, Logger);
+        _playerModels.Remove(player!.Slot);
+        ClearPlayerRandomGunCache(player.Slot);
+
         var loadout = GetOrCreateLoadout(player.Slot);
-        player.PrintToChat(" \x04[PlayerSkinMod]\x01 --- Diagnostic Info ---");
-        player.PrintToChat($" \x04[PlayerSkinMod]\x01 Slot: {player.Slot}");
-        player.PrintToChat($" \x04[PlayerSkinMod]\x01 Loadout file: {_loadoutFilePath}");
-        player.PrintToChat($" \x04[PlayerSkinMod]\x01 File exists: {File.Exists(_loadoutFilePath)}");
-        player.PrintToChat($" \x04[PlayerSkinMod]\x01 Loaded loadouts: {_playerLoadouts.Count}");
-        player.PrintToChat($" \x04[PlayerSkinMod]\x01 KnifeCT: {loadout.KnifeIndexCt}, KnifeT: {loadout.KnifeIndexT}, GloveCT: {loadout.GloveIndexCt}, GloveT: {loadout.GloveIndexT}, AgentCT: {loadout.AgentModelCt}, AgentT: {loadout.AgentModelT}, Music: {loadout.MusicKit}");
-        player.PrintToChat($" \x04[PlayerSkinMod]\x01 UseRandom: {loadout.UseRandom}, Weapons: {loadout.WeaponPaints.Count}, Keychains: {loadout.WeaponKeychains.Count}");
-        player.PrintToChat($" \x04[PlayerSkinMod]\x01 Attribute setter: {(_setAttrByName == null ? "NOT RESOLVED - skins disabled" : "ok")}");
-        player.PrintToChat(" \x04[PlayerSkinMod]\x01 --- End Diagnostic ---");
-        player.PrintToChat(" \x04[PlayerSkinMod]\x10 Respawn to apply skins.");
+        player.PrintToChat($" \x04[CS2 Skin Forge]\x01 Slot {player.Slot} | Weapons CT:{loadout.WeaponPaintsCt.Count} T:{loadout.WeaponPaintsT.Count} | RandomFill:{loadout.UseRandom} | Setter:{(_setAttrByName != null ? "OK" : "MISSING")}");
+
+        if (player.PawnIsAlive && player.PlayerPawn?.Value is { IsValid: true } pawn)
+        {
+            ApplyPlayerCosmetics(player, pawn, liveHotReload: true);
+            player.PrintToChat(" \x04[CS2 Skin Forge]\x10 Loadout reloaded & applied live!");
+        }
+        else
+        {
+            player.PrintToChat(" \x04[CS2 Skin Forge]\x10 Loadout reloaded — will apply on next spawn.");
+        }
     }
 
     private void OnSkinRandomCommand(CCSPlayerController? player, CommandInfo command)
     {
-        if (player == null || !player.IsValid) return;
-        var loadout = GetOrCreateLoadout(player.Slot);
+        if (!IsValidHumanPlayer(player)) return;
+        var loadout = GetOrCreateLoadout(player!.Slot);
         loadout.UseRandom = true;
-        player.PrintToChat(" \x04[PlayerSkinMod]\x01 Random skin mode enabled!");
+        ClearPlayerRandomGunCache(player.Slot);
+        if (player.PawnIsAlive && player.PlayerPawn?.Value is { IsValid: true } pawn)
+            ApplyPlayerCosmetics(player, pawn, liveHotReload: true);
+        player.PrintToChat(" \x04[CS2 Skin Forge]\x01 Random skin mode enabled!");
     }
 
     private void OnSkinResetCommand(CCSPlayerController? player, CommandInfo command)
     {
-        if (player == null || !player.IsValid) return;
-        _playerLoadouts.Remove(player.Slot);
-        player.PrintToChat(" \x04[PlayerSkinMod]\x01 All skins reset to default!");
+        if (!IsValidHumanPlayer(player)) return;
+        _playerLoadouts.Remove(player!.Slot);
+        _playerModels.Remove(player.Slot);
+        ClearPlayerRandomGunCache(player.Slot);
+        player.PrintToChat(" \x04[CS2 Skin Forge]\x01 Skins reset for this session.");
+    }
+
+    private void ClearPlayerRandomGunCache(int slot)
+    {
+        foreach (var key in _playerGunPaints.Keys.Where(k => k.Slot == slot).ToList())
+            _playerGunPaints.Remove(key);
     }
 
     private PlayerLoadout GetOrCreateLoadout(int slot)
@@ -187,150 +188,86 @@ public class PlayerSkinModPlugin : BasePlugin
         return loadout;
     }
 
-    /// <summary>
-    /// Resolve the music kit to apply. The panel stores the REAL MusicKitID
-    /// (e.g. 3 = Crimson Assault) in the loadout — do not treat it as an
-    /// index into KitIds. Unset (&lt;= 0) means pick a random kit.
-    /// </summary>
     private int ResolveMusicKitId(PlayerLoadout loadout) =>
         loadout.MusicKit > 0
             ? loadout.MusicKit
             : StaticData.KitIds[_rng.Next(StaticData.KitIds.Length)];
 
-    [GameEventHandler]
-    public HookResult OnPlayerSpawn(EventPlayerSpawn @event, GameEventInfo info)
+    private string ResolveAgentModel(int slot, PlayerLoadout loadout, bool isCT)
     {
-        var player = @event.Userid;
+        if (_playerModels.TryGetValue(slot, out var cached) && !string.IsNullOrEmpty(cached))
+            return cached;
 
-        if (player == null
-            || !player.IsValid
-            || player.IsBot
-            || player.PlayerPawn == null
-            || !player.PlayerPawn.IsValid
-            || player.PlayerPawn.Value == null
-            || !player.PlayerPawn.Value.IsValid)
-            return HookResult.Continue;
+        var pool = isCT ? StaticData.CtModels : StaticData.TModels;
+        int agentIdx = isCT ? loadout.AgentModelCt : loadout.AgentModelT;
+        string agentPath = isCT ? loadout.AgentModelPathCt : loadout.AgentModelPathT;
 
-        if ((CsTeam)player.TeamNum != CsTeam.CounterTerrorist
-            && (CsTeam)player.TeamNum != CsTeam.Terrorist)
-            return HookResult.Continue;
-
-        var loadout = GetOrCreateLoadout(player.Slot);
-        Logger.LogInformation($"[PlayerSkinMod] Player {player.Slot} spawned. Loadout: knifeCT={loadout.KnifeIndexCt}, knifeT={loadout.KnifeIndexT}, gloveCT={loadout.GloveIndexCt}, gloveT={loadout.GloveIndexT}, agentCT={loadout.AgentModelCt}, agentT={loadout.AgentModelT}, music={loadout.MusicKit}, random={loadout.UseRandom}, weaponsCT={loadout.WeaponPaintsCt.Count}, weaponsT={loadout.WeaponPaintsT.Count}, setAttrByName={_setAttrByName != null}");
-
-        bool isCT = (CsTeam)player.TeamNum == CsTeam.CounterTerrorist;
-
-        if (!_playerModels.TryGetValue(player.Slot, out string? model))
+        string? resolved = null;
+        if (!string.IsNullOrEmpty(agentPath))
         {
-            string[] pool;
-            int agentIdx;
-            string agentPath;
-            if (isCT)
-            {
-                pool = StaticData.CtModels;
-                agentIdx = loadout.AgentModelCt;
-                agentPath = loadout.AgentModelPathCt;
-            }
-            else
-            {
-                pool = StaticData.TModels;
-                agentIdx = loadout.AgentModelT;
-                agentPath = loadout.AgentModelPathT;
-            }
-
-            // Path-based lookup is the primary method (panel sends model path)
-            // This is more reliable than index-based because panel and StaticData arrays
-            // may have different orderings
-            if (!string.IsNullOrEmpty(agentPath))
-            {
-                var normalizedPath = agentPath.Replace('/', '\\');
-                var found = Array.FindIndex(pool, m => m.Equals(normalizedPath, StringComparison.OrdinalIgnoreCase));
-                if (found >= 0)
-                {
-                    model = pool[found];
-                    Logger.LogInformation($"[PlayerSkinMod] Agent resolved by path: {agentPath} -> index {found}");
-                }
-                else
-                {
-                    // Path not found in pool - log warning and fall back to random
-                    Logger.LogWarning($"[PlayerSkinMod] Agent path not found in pool: {agentPath} (pool has {pool.Length} models)");
-                }
-            }
-
-            // Only use index-based fallback if NO path was provided (legacy behavior)
-            if (model == null && string.IsNullOrEmpty(agentPath) && agentIdx >= 0)
-            {
-                model = pool[Math.Min(agentIdx, pool.Length - 1)];
-                Logger.LogInformation($"[PlayerSkinMod] Agent resolved by index (no path): {agentIdx} -> {model}");
-            }
-
-            // Final fallback: random model
-            if (model == null)
-            {
-                model = pool[_rng.Next(pool.Length)];
-                Logger.LogInformation($"[PlayerSkinMod] Agent resolved randomly -> {model}");
-            }
-
-            _playerModels[player.Slot] = model;
+            var normalized = agentPath.Replace('/', '\\');
+            int found = Array.FindIndex(pool, m => m.Equals(normalized, StringComparison.OrdinalIgnoreCase));
+            if (found >= 0) resolved = pool[found];
         }
 
-        int kitId = ResolveMusicKitId(loadout);
+        if (resolved == null && string.IsNullOrEmpty(agentPath) && agentIdx >= 0)
+            resolved = pool[Math.Min(agentIdx, pool.Length - 1)];
 
-        // Per-team knife selection (v1.6.0+); legacy shared fields are mirrored
-        // into the per-team fields by LoadoutService.
+        resolved ??= pool[_rng.Next(pool.Length)];
+        _playerModels[slot] = resolved;
+        return resolved;
+    }
+
+    private void ApplyPlayerCosmetics(CCSPlayerController player, CCSPlayerPawn pawn, bool liveHotReload)
+    {
+        var team = (CsTeam)player.TeamNum;
+        if (team != CsTeam.CounterTerrorist && team != CsTeam.Terrorist) return;
+
+        bool isCT = team == CsTeam.CounterTerrorist;
+        var loadout = GetOrCreateLoadout(player.Slot);
+
+        string assignedModel = ResolveAgentModel(player.Slot, loadout, isCT);
+        int kitId = ResolveMusicKitId(loadout);
+        int pinId = loadout.PinId;
+
         int knifeIndexSel = isCT ? loadout.KnifeIndexCt : loadout.KnifeIndexT;
         int knifePaintSel = isCT ? loadout.KnifePaintCt : loadout.KnifePaintT;
         int knifeSeedSel = isCT ? loadout.KnifeSeedCt : loadout.KnifeSeedT;
         float knifeWearSel = isCT ? loadout.KnifeWearCt : loadout.KnifeWearT;
-        int knifeIdx = knifeIndexSel >= 0 ? Math.Min(knifeIndexSel, StaticData.Knives.Length - 1) : _rng.Next(StaticData.Knives.Length);
-        int knifePaint = knifePaintSel >= 0 ? knifePaintSel : StaticData.KnifePaints[_rng.Next(StaticData.KnifePaints.Length)];
+        int knifeIdx = knifeIndexSel >= 0
+            ? Math.Min(knifeIndexSel, StaticData.Knives.Length - 1)
+            : _rng.Next(StaticData.Knives.Length);
+        int knifePaint = knifePaintSel >= 0
+            ? knifePaintSel
+            : StaticData.KnifePaints[_rng.Next(StaticData.KnifePaints.Length)];
+        var knife = StaticData.Knives[knifeIdx];
 
-        // Use per-team glove configuration
         ushort gloveDefIndex;
         int glovePaint;
         int gloveSeed;
         float gloveWear;
         if (isCT)
         {
-            // Prefer direct DefIndex from panel (v1.4.4+), fallback to StaticData index lookup
-            if (loadout.GloveDefIndexCt > 0)
-            {
-                gloveDefIndex = loadout.GloveDefIndexCt;
-            }
-            else
-            {
-                // GloveIndex maps to panel's glove TYPE array (0=Bloodhound, 1=Sport, etc.)
-                int gloveIdx = loadout.GloveIndexCt >= 0 ? Math.Min(loadout.GloveIndexCt, StaticData.GloveTypes.Length - 1) : _rng.Next(StaticData.GloveTypes.Length);
-                gloveDefIndex = StaticData.GloveTypes[gloveIdx];
-            }
-            glovePaint = loadout.GlovePaintCt >= 0 ? loadout.GlovePaintCt : StaticData.Gloves[0].PaintKit;
+            gloveDefIndex = loadout.GloveDefIndexCt > 0
+                ? loadout.GloveDefIndexCt
+                : StaticData.GloveTypes[loadout.GloveIndexCt >= 0 ? Math.Min(loadout.GloveIndexCt, StaticData.GloveTypes.Length - 1) : _rng.Next(StaticData.GloveTypes.Length)];
+            glovePaint = loadout.GlovePaintCt >= 0 ? loadout.GlovePaintCt : PickRandomGlovePaint(gloveDefIndex);
             gloveSeed = loadout.GloveSeedCt;
             gloveWear = loadout.GloveWearCt;
         }
         else
         {
-            if (loadout.GloveDefIndexT > 0)
-            {
-                gloveDefIndex = loadout.GloveDefIndexT;
-            }
-            else
-            {
-                // GloveIndex maps to panel's glove TYPE array (0=Bloodhound, 1=Sport, etc.)
-                int gloveIdx = loadout.GloveIndexT >= 0 ? Math.Min(loadout.GloveIndexT, StaticData.GloveTypes.Length - 1) : _rng.Next(StaticData.GloveTypes.Length);
-                gloveDefIndex = StaticData.GloveTypes[gloveIdx];
-            }
-            glovePaint = loadout.GlovePaintT >= 0 ? loadout.GlovePaintT : StaticData.Gloves[0].PaintKit;
+            gloveDefIndex = loadout.GloveDefIndexT > 0
+                ? loadout.GloveDefIndexT
+                : StaticData.GloveTypes[loadout.GloveIndexT >= 0 ? Math.Min(loadout.GloveIndexT, StaticData.GloveTypes.Length - 1) : _rng.Next(StaticData.GloveTypes.Length)];
+            glovePaint = loadout.GlovePaintT >= 0 ? loadout.GlovePaintT : PickRandomGlovePaint(gloveDefIndex);
             gloveSeed = loadout.GloveSeedT;
             gloveWear = loadout.GloveWearT;
         }
 
-        var pawn = player.PlayerPawn.Value;
-        var assignedModel = model;
-        var knife = StaticData.Knives[knifeIdx];
-
         Server.NextFrame(() =>
         {
-            if (pawn == null || !pawn.IsValid) return;
+            if (pawn == null || !pawn.IsValid || !player.IsValid) return;
 
             pawn.SetModel(assignedModel);
             Utilities.SetStateChanged(pawn, "CBaseEntity", "m_CBodyComponent");
@@ -339,29 +276,46 @@ public class PlayerSkinModPlugin : BasePlugin
             pawn.Render = Color.FromArgb(255, c.R, c.G, c.B);
             Utilities.SetStateChanged(pawn, "CBaseModelEntity", "m_clrRender");
 
-            if (player == null || !player.IsValid) return;
+            WeaponService.ApplyMusicKit(player, kitId);
+            WeaponService.ApplyPin(player, pinId);
 
-            player.MusicKitID = kitId;
-            Utilities.SetStateChanged(player, "CCSPlayerController", "m_iMusicKitID");
-
-            // Apply knife + gloves via deferred wearables.
-            // Knife is applied on both passes (immediate + 0.10f) for reliability.
-            // Gloves are also applied on both passes — the second call is a safety net
-            // in case the first call hit a timing issue (model not fully loaded, etc.).
-            ApplyWearables(player, pawn, knife.DefIndex, knifePaint, knifeSeedSel, knifeWearSel, gloveDefIndex, glovePaint, gloveSeed, gloveWear, applyGloves: true);
-            AddTimer(0.10f, () => { if (pawn != null && pawn.IsValid) ApplyWearables(player, pawn, knife.DefIndex, knifePaint, knifeSeedSel, knifeWearSel, gloveDefIndex, glovePaint, gloveSeed, gloveWear, applyGloves: true); });
-
-            // Re-apply gun skins to weapons already in the inventory. Weapons
-            // carried across round restarts never pass through GiveNamedItem,
-            // so without this pass they would keep the previous (or default)
-            // skin — one source of the intermittent default-texture reports.
-            AddTimer(0.20f, () =>
+            ApplyWearables(player, pawn, knife.DefIndex, knifePaint, knifeSeedSel, knifeWearSel, gloveDefIndex, glovePaint, gloveSeed, gloveWear);
+            AddTimer(0.10f, () =>
             {
-                if (player == null || !player.IsValid || pawn == null || !pawn.IsValid) return;
-                ReapplyHeldWeaponSkins(player, pawn);
+                if (pawn != null && pawn.IsValid && player.IsValid)
+                    ApplyWearables(player, pawn, knife.DefIndex, knifePaint, knifeSeedSel, knifeWearSel, gloveDefIndex, glovePaint, gloveSeed, gloveWear);
             });
-        });
 
+            if (liveHotReload)
+            {
+                WeaponService.RefreshLiveFirearms(player, pawn, (d, cb) => AddTimer(d, cb), Logger);
+            }
+            else
+            {
+                AddTimer(0.20f, () =>
+                {
+                    if (player != null && player.IsValid && pawn != null && pawn.IsValid)
+                        ReapplyHeldWeaponSkins(player, pawn);
+                });
+            }
+        });
+    }
+
+    private int PickRandomGlovePaint(ushort gloveDefIndex)
+    {
+        var matching = StaticData.Gloves.Where(g => g.DefIndex == gloveDefIndex).Select(g => g.PaintKit).ToArray();
+        return matching.Length > 0 ? matching[_rng.Next(matching.Length)] : StaticData.Gloves[0].PaintKit;
+    }
+
+    [GameEventHandler]
+    public HookResult OnPlayerSpawn(EventPlayerSpawn @event, GameEventInfo info)
+    {
+        var player = @event.Userid;
+        if (!IsValidHumanPlayer(player)
+            || player!.PlayerPawn?.Value is not { IsValid: true } pawn)
+            return HookResult.Continue;
+
+        ApplyPlayerCosmetics(player, pawn, liveHotReload: false);
         return HookResult.Continue;
     }
 
@@ -369,43 +323,35 @@ public class PlayerSkinModPlugin : BasePlugin
     public HookResult OnPlayerDeath(EventPlayerDeath @event, GameEventInfo info)
     {
         var attacker = @event.Attacker;
-        if (attacker == null || !attacker.IsValid || attacker.IsBot)
+        if (!IsValidHumanPlayer(attacker))
             return HookResult.Continue;
 
-        var pawn = attacker.PlayerPawn?.Value;
+        var pawn = attacker!.PlayerPawn?.Value;
         if (pawn == null || !pawn.IsValid) return HookResult.Continue;
 
         var weapon = pawn.WeaponServices?.ActiveWeapon?.Value;
         if (weapon == null || !weapon.IsValid) return HookResult.Continue;
 
-        var name = weapon.DesignerName;
-        if (string.IsNullOrEmpty(name) || name.Contains("knife") || name == "weapon_bayonet")
+        if (WeaponService.IsKnifeDesignerName(weapon.DesignerName))
             return HookResult.Continue;
 
         ushort defIndex = weapon.AttributeManager?.Item?.ItemDefinitionIndex ?? 0;
         if (defIndex == 0) return HookResult.Continue;
 
-        int slot = attacker.Slot;
-        var loadout = GetOrCreateLoadout(slot);
-
+        var loadout = GetOrCreateLoadout(attacker.Slot);
         if (!loadout.WeaponStatTrak.TryGetValue(defIndex, out var statTrak) || !statTrak.Enabled)
             return HookResult.Continue;
 
         statTrak.Count++;
-        Logger.LogInformation($"[PlayerSkinMod] StatTrak: {attacker.PlayerName} kill with defIndex {defIndex}, count = {statTrak.Count}");
 
-        if (_setAttrByName != null)
+        if (_setAttrByName != null && weapon.AttributeManager?.Item is { } item)
         {
-            var item = weapon.AttributeManager?.Item;
-            if (item != null)
-            {
-                uint count = (uint)Math.Max(0, statTrak.Count);
-                weapon.FallbackStatTrak = (int)count;
-                Utilities.SetStateChanged(weapon, "CEconEntity", "m_nFallbackStatTrak");
-                _setAttrByName.Invoke(item.NetworkedDynamicAttributes.Handle, "kill eater", WeaponService.UIntToFloat(count));
-                _setAttrByName.Invoke(item.AttributeList.Handle, "kill eater", WeaponService.UIntToFloat(count));
-                Utilities.SetStateChanged(weapon, "CEconEntity", "m_AttributeManager");
-            }
+            uint count = (uint)Math.Max(0, statTrak.Count);
+            weapon.FallbackStatTrak = (int)count;
+            Utilities.SetStateChanged(weapon, "CEconEntity", "m_nFallbackStatTrak");
+            _setAttrByName.Invoke(item.NetworkedDynamicAttributes.Handle, "kill eater", WeaponService.UIntToFloat(count));
+            _setAttrByName.Invoke(item.AttributeList.Handle, "kill eater", WeaponService.UIntToFloat(count));
+            Utilities.SetStateChanged(weapon, "CEconEntity", "m_AttributeManager");
         }
 
         return HookResult.Continue;
@@ -435,16 +381,23 @@ public class PlayerSkinModPlugin : BasePlugin
         }
     }
 
-    private void ApplyWearables(CCSPlayerController player, CCSPlayerPawn pawn, ushort knifeDefIndex, int knifePaintKit, int knifeSeed, float knifeWear, ushort gloveDefIndex, int glovePaintKit, int gloveSeed, float gloveWear, bool applyGloves = true)
+    private void ApplyWearables(
+        CCSPlayerController player,
+        CCSPlayerPawn pawn,
+        ushort knifeDefIndex,
+        int knifePaintKit,
+        int knifeSeed,
+        float knifeWear,
+        ushort gloveDefIndex,
+        int glovePaintKit,
+        int gloveSeed,
+        float gloveWear)
     {
-        if (player == null || !player.IsValid || pawn == null || !pawn.IsValid)
+        if (!player.IsValid || !pawn.IsValid || _setAttrByName == null)
             return;
 
-        if (_setAttrByName == null) return;
-
         WeaponService.ReplaceKnife(player, pawn, knifeDefIndex, knifePaintKit, _legacyPaints, _setAttrByName, knifeSeed, knifeWear, Logger);
-        if (applyGloves)
-            WeaponService.ApplyGloves(player, pawn, gloveDefIndex, glovePaintKit, _setAttrByName, gloveSeed, gloveWear, (delay, cb) => AddTimer(delay, cb));
+        WeaponService.ApplyGloves(player, pawn, gloveDefIndex, glovePaintKit, _setAttrByName, _updateItemView, gloveSeed, gloveWear, (delay, cb) => AddTimer(delay, cb));
     }
 
     private HookResult OnGiveNamedItemPost(DynamicHook hook)
@@ -465,17 +418,14 @@ public class PlayerSkinModPlugin : BasePlugin
                 return HookResult.Continue;
 
             var player = WeaponService.GetPlayerFromItemServices(itemServices);
-            if (player == null || !player.IsValid || player.IsBot)
+            if (!IsValidHumanPlayer(player))
                 return HookResult.Continue;
 
-            int slot = player.Slot;
+            int slot = player!.Slot;
             ulong steamId = player.SteamID;
             var team = (CsTeam)player.TeamNum;
             ApplySkinForPlayer(slot, weapon, steamId, team);
 
-            // Re-apply on the next frame and once more shortly after: entity
-            // creation timing varies, and a single pass occasionally loses the
-            // race against the client's initial snapshot (skin shows default).
             Server.NextFrame(() =>
             {
                 if (weapon != null && weapon.IsValid)
@@ -499,30 +449,23 @@ public class PlayerSkinModPlugin : BasePlugin
     {
         if (_setAttrByName == null || weapon == null || !weapon.IsValid) return;
 
-        var loadout = GetOrCreateLoadout(slot);
-
         var name = weapon.DesignerName;
-        if (string.IsNullOrEmpty(name)) return;
-        if (name.Contains("knife") || name == "weapon_bayonet") return;
+        if (string.IsNullOrEmpty(name) || WeaponService.IsKnifeDesignerName(name)) return;
 
         ushort defIndex = weapon.AttributeManager?.Item?.ItemDefinitionIndex ?? 0;
         if (defIndex == 0) return;
 
-        // Per-team paint maps (v1.6.0+); LoadoutService mirrors legacy shared
-        // maps into both team maps, so these are the single lookup source.
+        var loadout = GetOrCreateLoadout(slot);
         bool isCT = team == CsTeam.CounterTerrorist;
         var paints = isCT ? loadout.WeaponPaintsCt : loadout.WeaponPaintsT;
         var seeds = isCT ? loadout.WeaponSeedsCt : loadout.WeaponSeedsT;
         var wears = isCT ? loadout.WeaponWearsCt : loadout.WeaponWearsT;
 
-        // Attachments are independent of the skin: a charm or sticker can be
-        // set on a weapon with no paint, and the client renders them on the
-        // stock finish.
         string? nametag = loadout.WeaponNametags.TryGetValue(defIndex, out string? nt) ? nt : null;
         StatTrakInfo? statTrak = loadout.WeaponStatTrak.TryGetValue(defIndex, out StatTrakInfo? st) ? st : null;
         List<StickerInfo>? stickers = loadout.WeaponStickers.TryGetValue(defIndex, out var stickerList) ? stickerList : null;
         KeychainInfo? keychain = loadout.WeaponKeychains.TryGetValue(defIndex, out var charm) ? charm : null;
-        bool hasAttachments = (stickers != null && stickers.Count > 0)
+        bool hasAttachments = (stickers != null && stickers.Count > 0 && stickers.Any(s => s.Id > 0))
             || (keychain != null && keychain.Id > 0)
             || !string.IsNullOrEmpty(nametag)
             || (statTrak != null && statTrak.Enabled);
@@ -543,8 +486,6 @@ public class PlayerSkinModPlugin : BasePlugin
         }
         else if (hasAttachments)
         {
-            // Paint kit 0 is the stock finish; the client still composites the
-            // charm, stickers, nametag and counter onto it.
             paint = 0;
         }
         else
@@ -555,10 +496,6 @@ public class PlayerSkinModPlugin : BasePlugin
         int seed = seeds.TryGetValue(defIndex, out int s) ? s : 0;
         float wear = wears.TryGetValue(defIndex, out float w) ? w : 0.01f;
 
-        // All skin/sticker/keychain application lives in WeaponService: the
-        // plugin only decides WHAT to apply, the service knows HOW. Everything
-        // goes through one call so the paint and the attachments reach the
-        // client in the same rebuild.
         WeaponService.ApplySkinToWeapon(
             weapon, defIndex, paint, _legacyPaints, _setAttrByName,
             seed, wear, (uint)steamId, nametag, statTrak, stickers, keychain, Logger);
@@ -568,14 +505,14 @@ public class PlayerSkinModPlugin : BasePlugin
     public HookResult OnItemPickup(EventItemPickup @event, GameEventInfo info)
     {
         var player = @event.Userid;
-        if (player == null || !player.IsValid || player.IsBot)
+        if (!IsValidHumanPlayer(player))
             return HookResult.Continue;
 
         var item = @event.Item;
         if (string.IsNullOrEmpty(item) || !(item.Contains("knife") || item.Contains("bayonet")))
             return HookResult.Continue;
 
-        var pawn = player.PlayerPawn?.Value;
+        var pawn = player!.PlayerPawn?.Value;
         if (pawn == null || !pawn.IsValid)
             return HookResult.Continue;
 
@@ -589,8 +526,7 @@ public class PlayerSkinModPlugin : BasePlugin
     {
         try
         {
-            if (pawn == null || !pawn.IsValid) return;
-
+            if (!pawn.IsValid) return;
             var weapons = pawn.WeaponServices?.MyWeapons;
             if (weapons == null) return;
 
@@ -601,7 +537,6 @@ public class PlayerSkinModPlugin : BasePlugin
 
                 var name = w.DesignerName;
                 if (string.IsNullOrEmpty(name)) continue;
-
                 if (!StaticData.KnifeDefIndexByName.TryGetValue(name, out ushort defIndex)) continue;
 
                 var item = w.AttributeManager?.Item;
@@ -622,39 +557,32 @@ public class PlayerSkinModPlugin : BasePlugin
     public HookResult OnPlayerTeam(EventPlayerTeam @event, GameEventInfo info)
     {
         var player = @event.Userid;
-        if (player == null || !player.IsValid || player.IsBot)
+        if (!IsValidHumanPlayer(player))
             return HookResult.Continue;
 
-        int slot = player.Slot;
+        int slot = player!.Slot;
         _playerModels.Remove(slot);
-        foreach (var key in _playerGunPaints.Keys.Where(k => k.Slot == slot).ToList())
-            _playerGunPaints.Remove(key);
-
+        ClearPlayerRandomGunCache(slot);
         return HookResult.Continue;
     }
 
     [GameEventHandler(HookMode.Pre)]
     public HookResult OnRoundMvp(EventRoundMvp @event, GameEventInfo info)
     {
-        if (_handling)
+        if (_handlingMvp)
             return HookResult.Continue;
 
         var player = @event.Userid;
-
-        if (player == null || !player.IsValid || player.IsBot)
+        if (!IsValidHumanPlayer(player))
             return HookResult.Continue;
 
-        var loadout = GetOrCreateLoadout(player.Slot);
+        var loadout = GetOrCreateLoadout(player!.Slot);
         int kitId = ResolveMusicKitId(loadout);
 
         info.DontBroadcast = true;
-        _handling = true;
+        _handlingMvp = true;
 
-        if (player.MusicKitID != kitId)
-        {
-            player.MusicKitID = kitId;
-            Utilities.SetStateChanged(player, "CCSPlayerController", "m_iMusicKitID");
-        }
+        WeaponService.ApplyMusicKit(player, kitId);
 
         EventRoundMvp? newEvent = null;
         try
@@ -668,17 +596,16 @@ public class PlayerSkinModPlugin : BasePlugin
                 Value      = @event.Value,
             };
 
-            foreach (var human in Utilities.GetPlayers()
-                         .Where(p => p.IsValid && !p.IsHLTV && !p.IsBot))
+            foreach (var human in Utilities.GetPlayers().Where(IsValidHumanPlayer))
             {
                 try { newEvent.FireEventToClient(human); }
-                catch { }
+                catch { /* ignore disconnected client */ }
             }
         }
         finally
         {
-            try { newEvent?.Free(); } catch { }
-            _handling = false;
+            try { newEvent?.Free(); } catch { /* ignore */ }
+            _handlingMvp = false;
         }
 
         return HookResult.Continue;

@@ -1,361 +1,292 @@
-import { useState, useEffect } from 'react';
-import Header from './components/Header';
-import TabNavigation from './components/TabNavigation';
-import WeaponPanel from './components/WeaponPanel';
-import KnifePanel from './components/KnifePanel';
-import GlovePanel from './components/GlovePanel';
-import AgentPanel from './components/AgentPanel';
-import MusicKitPanel from './components/MusicKitPanel';
-import PreviewPanel from './components/PreviewPanel';
-import StatusBar from './components/StatusBar';
-import SettingsPanel from './components/SettingsPanel';
-import AboutDialog from './components/AboutDialog';
-import DisclaimerDialog from './components/DisclaimerDialog';
-import TutorialDialog from './components/TutorialDialog';
-import UpdateBanner from './components/UpdateBanner';
+import { useState, useEffect, useCallback } from 'react';
+import { AlertTriangle, DownloadCloud, RefreshCw } from 'lucide-react';
+import type { NavSection } from './types/loadout';
+import type { AppConfig, PluginCheckResult } from './types/api';
+import { tauriApi } from './services/tauriApi';
+import { setLanguage, useT } from './i18n';
+import { useLoadoutStore, loadoutActions } from './store/loadoutStore';
+import { pushToast } from './store/toastStore';
+import Sidebar from './components/layout/Sidebar';
+import TopBar from './components/layout/TopBar';
+import UpdateBanner from './components/layout/UpdateBanner';
+import LoadoutDock from './components/layout/LoadoutDock';
+import WeaponView from './components/views/WeaponView';
+import KnifeView from './components/views/KnifeView';
+import GloveView from './components/views/GloveView';
+import AgentView from './components/views/AgentView';
+import MusicKitView from './components/views/MusicKitView';
+import PinView from './components/views/PinView';
+import SettingsModal from './components/dialogs/SettingsModal';
+import PresetsModal from './components/dialogs/PresetsModal';
+import AboutModal from './components/dialogs/AboutModal';
+import TutorialModal from './components/dialogs/TutorialModal';
+import DisclaimerModal from './components/dialogs/DisclaimerModal';
 import Modal from './components/ui/Modal';
-import { Loadout } from './utils/types';
-import { useT } from './i18n';
-import { api, type AppConfig, type PluginCheckResult, type UpdateCheckResult } from './lib/api';
-import { openUrl } from "@tauri-apps/plugin-opener";
+import ToastContainer from './components/ui/ToastContainer';
 
-const TUTORIAL_KEY = 'cs2skinmod.tutorial.done';
-const UPDATE_DISMISS_KEY = 'cs2skinmod.update.dismissed';
+const TUTORIAL_SEEN_KEY = 'cs2skinmod.tutorial.seen';
 
-const defaultLoadout: Loadout = {
-  weaponPaints: {},
-  weaponWears: {},
-  weaponSeeds: {},
-  weaponPaintsCt: {},
-  weaponWearsCt: {},
-  weaponSeedsCt: {},
-  weaponPaintsT: {},
-  weaponWearsT: {},
-  weaponSeedsT: {},
-  weaponStickers: {},
-  weaponKeychains: {},
-  weaponNametags: {},
-  weaponStatTrak: {},
-  knifeIndex: -1,
-  knifePaint: -1,
-  knifeWear: 0.01,
-  knifeSeed: 0,
-  knifeIndexCt: -1,
-  knifePaintCt: -1,
-  knifeWearCt: 0.01,
-  knifeSeedCt: 0,
-  knifeIndexT: -1,
-  knifePaintT: -1,
-  knifeWearT: 0.01,
-  knifeSeedT: 0,
-  gloveIndexCt: -1,
-  glovePaintCt: -1,
-  gloveWearCt: 0.01,
-  gloveSeedCt: 0,
-  gloveDefIndexCt: 0,
-  gloveIndexT: -1,
-  glovePaintT: -1,
-  gloveWearT: 0.01,
-  gloveSeedT: 0,
-  gloveDefIndexT: 0,
-  agentModelCt: -1,
-  agentModelT: -1,
-  agentModelPathCt: '',
-  agentModelPathT: '',
-  musicKit: -1,
-  useRandom: true,
-};
+export default function App() {
+  const { t, lang } = useT();
+  const { autoApply } = useLoadoutStore();
 
-/** Migrate a saved loadout: copy legacy shared weapon/knife fields into the
- *  per-team fields when the per-team fields are still empty (pre-v1.6.0 saves). */
-function migrateLoadout(saved: Partial<Loadout>): Partial<Loadout> {
-  const merged = { ...saved };
-  const hasTeamPaints =
-    Object.keys(saved.weaponPaintsCt ?? {}).length > 0 ||
-    Object.keys(saved.weaponPaintsT ?? {}).length > 0;
-  if (!hasTeamPaints && Object.keys(saved.weaponPaints ?? {}).length > 0) {
-    merged.weaponPaintsCt = { ...saved.weaponPaints };
-    merged.weaponPaintsT = { ...saved.weaponPaints };
-    merged.weaponWearsCt = { ...(saved.weaponWears ?? {}) };
-    merged.weaponWearsT = { ...(saved.weaponWears ?? {}) };
-    merged.weaponSeedsCt = { ...(saved.weaponSeeds ?? {}) };
-    merged.weaponSeedsT = { ...(saved.weaponSeeds ?? {}) };
-  }
-  const hasTeamKnife = (saved.knifeIndexCt ?? -1) >= 0 || (saved.knifeIndexT ?? -1) >= 0;
-  if (!hasTeamKnife && (saved.knifeIndex ?? -1) >= 0) {
-    merged.knifeIndexCt = saved.knifeIndex!;
-    merged.knifeIndexT = saved.knifeIndex!;
-    merged.knifePaintCt = saved.knifePaint ?? -1;
-    merged.knifePaintT = saved.knifePaint ?? -1;
-    merged.knifeWearCt = saved.knifeWear ?? 0.01;
-    merged.knifeWearT = saved.knifeWear ?? 0.01;
-    merged.knifeSeedCt = saved.knifeSeed ?? 0;
-    merged.knifeSeedT = saved.knifeSeed ?? 0;
-  }
-  return merged;
-}
+  const [activeSection, setActiveSection] = useState<NavSection>('weapons');
+  const [showInspector, setShowInspector] = useState(true);
+  const [config, setConfig] = useState<AppConfig>({
+    language: null,
+    cs2Path: null,
+    autoApply: false,
+  });
+  const [pluginCheck, setPluginCheck] = useState<PluginCheckResult | null>(null);
 
-function App() {
-  const { t } = useT();
-  const [activeTab, setActiveTab] = useState('weapons');
   const [showSettings, setShowSettings] = useState(false);
+  const [showPresets, setShowPresets] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const [showTutorial, setShowTutorial] = useState(false);
-  const [_config, setConfig] = useState<AppConfig | null>(null);
-  const [loadout, setLoadout] = useState<Loadout>({ ...defaultLoadout });
-  const [isLoading, setIsLoading] = useState(true);
-  const [update, setUpdate] = useState<UpdateCheckResult | null>(null);
+  const [showPluginPrompt, setShowPluginPrompt] = useState(false);
+  const [deployingPrompt, setDeployingPrompt] = useState(false);
 
-  const [status, setStatus] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
-  const [showPluginWarning, setShowPluginWarning] = useState(false);
-  const [pluginCheckResult, setPluginCheckResult] = useState<PluginCheckResult | null>(null);
-
-  // Load config and saved loadout on mount
-  useEffect(() => {
-    const init = async () => {
-      try {
-        const cfg = await api.getConfig();
-        setConfig(cfg);
-        // If CS2 path is not configured, auto-open settings as a setup reminder
-        if (!cfg.cs2Path) {
-          setShowSettings(true);
-        } else {
-          // Check if plugin files are present and up-to-date
-          try {
-            const check = await api.checkPluginFiles();
-            setPluginCheckResult(check);
-            if (!check.allPresent || check.versionMismatch) {
-              setShowPluginWarning(true);
-            }
-          } catch (e) {
-            console.error("Plugin check failed:", e);
-          }
-        }
-        // Try to load saved loadout for slot 0 (local player)
-        const saved = await api.loadLoadout(0);
-        if (saved) {
-          setLoadout(prev => ({ ...prev, ...migrateLoadout(saved) }));
-        }
-      } catch (e) {
-        console.error("Failed to initialize:", e);
-      }
-
-      // Non-blocking update check against the latest GitHub release
-      try {
-        const result = await api.checkUpdate();
-        const dismissed = localStorage.getItem(UPDATE_DISMISS_KEY);
-        if (result.updateAvailable && dismissed !== result.latestVersion) {
-          setUpdate(result);
-        }
-      } catch (e) {
-        console.warn("Update check failed:", e);
-      }
-      setIsLoading(false);
-    };
-    init();
+  const refreshPluginCheck = useCallback(async (): Promise<PluginCheckResult | null> => {
+    try {
+      const check = await tauriApi.checkPluginFiles();
+      setPluginCheck(check);
+      return check;
+    } catch {
+      return null;
+    }
   }, []);
 
-  const updateLoadout = (updates: Partial<Loadout>) => {
-    setLoadout(prev => ({ ...prev, ...updates }));
-  };
+  // Bootstrap config, CS2 auto-detect, saved loadout, presets, and plugin health
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        let cfg = await tauriApi.getConfig();
+        if (cfg.language) {
+          setLanguage(cfg.language);
+        }
 
-  const handleApply = async () => {
+        if (!cfg.cs2Path) {
+          try {
+            const detected = await tauriApi.detectCs2Path();
+            if (detected.selected && detected.valid) {
+              cfg = { ...cfg, cs2Path: detected.selected };
+              await tauriApi.saveConfig(cfg);
+            }
+          } catch {
+            /* ignore silent startup detection failures */
+          }
+        }
+
+        const [savedLoadout, presets, check] = await Promise.all([
+          tauriApi.loadLoadout(0).catch(() => null),
+          tauriApi.getPresets().catch(() => []),
+          tauriApi.checkPluginFiles().catch(() => null),
+        ]);
+
+        if (!mounted) return;
+
+        setConfig(cfg);
+        loadoutActions.hydrate(savedLoadout, presets, Boolean(cfg.autoApply));
+        setPluginCheck(check);
+
+        if (
+          check?.pathConfigured &&
+          (!check.allPresent || check.versionMismatch || !check.counterstrikesharpInstalled)
+        ) {
+          setShowPluginPrompt(true);
+        }
+      } catch (err) {
+        console.error('Initialization failed:', err);
+      }
+    })();
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const handleApply = useCallback(async () => {
+    if (!config.cs2Path) {
+      pushToast(t('status.pathNotConfigured'), 'warning');
+      setShowSettings(true);
+      return;
+    }
+    const ok = await loadoutActions.applyToGame();
+    if (ok) {
+      pushToast(t('status.applied'), 'success');
+    } else {
+      pushToast(t('status.error'), 'error');
+    }
+  }, [config.cs2Path, t]);
+
+  const handleReset = useCallback(() => {
+    loadoutActions.resetToDefault(false);
+    pushToast(t('status.reset'), 'info');
+  }, [t]);
+
+  const handleToggleAutoApply = useCallback(async () => {
+    const next = !autoApply;
+    loadoutActions.setAutoApply(next);
+    const updatedCfg: AppConfig = { ...config, language: lang, autoApply: next };
+    setConfig(updatedCfg);
     try {
-      // Mirror the CT per-team values into the legacy shared fields so an
-      // older deployed plugin still shows a sensible loadout.
-      const payload: Loadout = {
-        ...loadout,
-        weaponPaints: { ...loadout.weaponPaintsCt },
-        weaponWears: { ...loadout.weaponWearsCt },
-        weaponSeeds: { ...loadout.weaponSeedsCt },
-        knifeIndex: loadout.knifeIndexCt,
-        knifePaint: loadout.knifePaintCt,
-        knifeWear: loadout.knifeWearCt,
-        knifeSeed: loadout.knifeSeedCt,
-      };
-      await api.saveLoadout(0, payload);
-      setStatus({ message: t("status.applied"), type: 'success' });
-    } catch (e) {
-      console.error("Failed to save loadout:", e);
-      setStatus({ message: t("status.error"), type: 'error' });
+      await tauriApi.saveConfig(updatedCfg);
+    } catch {
+      /* ignore */
     }
-    setTimeout(() => setStatus(null), 3000);
-  };
+  }, [autoApply, config, lang]);
 
-  const handleReset = () => {
-    setLoadout({ ...defaultLoadout });
-    setStatus({ message: t("status.reset"), type: 'info' });
-    setTimeout(() => setStatus(null), 3000);
-  };
+  // Global Ctrl+S / Cmd+S shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleApply();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleApply]);
 
-  const handleDeployFromWarning = () => {
-    setShowPluginWarning(false);
-    setShowSettings(true);
-  };
-
-  const handleDismissPluginWarning = () => {
-    setShowPluginWarning(false);
-  };
-
-  const handleDismissUpdate = () => {
-    if (update) {
-      try { localStorage.setItem(UPDATE_DISMISS_KEY, update.latestVersion); } catch {}
+  const handlePromptDeploy = async () => {
+    setDeployingPrompt(true);
+    try {
+      await tauriApi.deployAddons();
+      const check = await refreshPluginCheck();
+      setShowPluginPrompt(false);
+      if (check?.allPresent && !check.versionMismatch) {
+        pushToast(t('status.deployed'), 'success');
+      } else {
+        pushToast(t('status.deployVerifyFailed'), 'warning');
+      }
+    } catch (err) {
+      pushToast(`${t('status.deployError')}: ${String(err)}`, 'error');
+    } finally {
+      setDeployingPrompt(false);
     }
-    setUpdate(null);
   };
 
   const handleDisclaimerAccepted = () => {
-    // First real launch: show the tutorial right after the disclaimer
     try {
-      if (!localStorage.getItem(TUTORIAL_KEY)) {
+      if (!localStorage.getItem(TUTORIAL_SEEN_KEY)) {
+        localStorage.setItem(TUTORIAL_SEEN_KEY, 'true');
         setShowTutorial(true);
       }
     } catch {
-      setShowTutorial(true);
-    }
-  };
-
-  const handleTutorialClose = () => {
-    try { localStorage.setItem(TUTORIAL_KEY, 'true'); } catch {}
-    setShowTutorial(false);
-  };
-
-  const renderPanel = () => {
-    switch (activeTab) {
-      case 'weapons':
-        return <WeaponPanel loadout={loadout} updateLoadout={updateLoadout} />;
-      case 'knives':
-        return <KnifePanel loadout={loadout} updateLoadout={updateLoadout} />;
-      case 'gloves':
-        return <GlovePanel loadout={loadout} updateLoadout={updateLoadout} />;
-      case 'agents':
-        return <AgentPanel loadout={loadout} updateLoadout={updateLoadout} />;
-      case 'music':
-        return <MusicKitPanel loadout={loadout} updateLoadout={updateLoadout} />;
-      default:
-        return <WeaponPanel loadout={loadout} updateLoadout={updateLoadout} />;
+      /* ignore */
     }
   };
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden" data-tauri-drag-region>
-      <Header onSettingsClick={() => setShowSettings(true)} onAboutClick={() => setShowAbout(true)} />
-      <UpdateBanner update={update} onDismiss={handleDismissUpdate} />
+    <div className="h-screen w-screen overflow-hidden flex bg-[#07090e] text-slate-100">
+      {/* Left Studio Navigation Sidebar */}
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        onOpenPresets={() => setShowPresets(true)}
+        onOpenSettings={() => setShowSettings(true)}
+        pluginCheck={pluginCheck}
+      />
 
-      <main className="flex-1 max-w-7xl mx-auto w-full px-4 py-4 overflow-hidden">
-        {isLoading ? (
-          <div className="flex items-center justify-center h-full">
-            <div className="text-center space-y-3">
-              <div className="w-8 h-8 border-2 border-amber-500/30 border-t-amber-500 rounded-full animate-spin mx-auto" />
-              <p className="text-sm text-gray-500">{t("common.loading")}</p>
-            </div>
-          </div>
-        ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 h-full">
-          <div className="lg:col-span-3 space-y-3 overflow-hidden flex flex-col">
-            <TabNavigation activeTab={activeTab} setActiveTab={setActiveTab} />
-            <div className="flex-1 overflow-y-auto pr-1.5">
-              {renderPanel()}
-            </div>
-          </div>
+      {/* Main Studio Area */}
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        <TopBar
+          activeSection={activeSection}
+          showInspector={showInspector}
+          onToggleInspector={() => setShowInspector((v) => !v)}
+          onApply={() => void handleApply()}
+          onReset={handleReset}
+          onToggleAutoApply={() => void handleToggleAutoApply()}
+          onOpenSettings={() => setShowSettings(true)}
+          onOpenAbout={() => setShowAbout(true)}
+        />
 
-          <div className="space-y-3 overflow-y-auto">
-            <PreviewPanel loadout={loadout} />
-            <div className="card space-y-2.5">
-              <button onClick={handleApply} className="btn-primary w-full">
-                {t("btn.apply")}
-              </button>
-              <button onClick={handleReset} className="btn-secondary w-full">
-                {t("btn.reset")}
-              </button>
-            </div>
-          </div>
+        <UpdateBanner />
+
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          <main className="flex-1 overflow-y-auto p-5 min-w-0">
+            {activeSection === 'weapons' && <WeaponView />}
+            {activeSection === 'knives' && <KnifeView />}
+            {activeSection === 'gloves' && <GloveView />}
+            {activeSection === 'agents' && <AgentView />}
+            {activeSection === 'music' && <MusicKitView />}
+            {activeSection === 'pins' && <PinView />}
+          </main>
+
+          {showInspector && <LoadoutDock onNavigate={setActiveSection} />}
         </div>
-        )}
-      </main>
+      </div>
 
-      <StatusBar status={status} />
-
-      <footer className="text-center text-[10px] text-gray-600 py-1.5 border-t border-white/[0.04]">
-        <span
-          onClick={() => openUrl("https://github.com/kaecho/CS2-Skin-Forge")}
-          className="hover:text-gray-400 transition-colors cursor-pointer"
-        >
-          CS2 Skin Mod
-        </span>
-        <span className="mx-1">·</span>
-        <span>Open Source & Free · 开源免费软件 · 请勿上当受骗</span>
-      </footer>
-
-      <SettingsPanel
+      {/* Dialogs & Overlays */}
+      <SettingsModal
         isOpen={showSettings}
         onClose={() => setShowSettings(false)}
-        onConfigSaved={setConfig}
-        onLoadoutCleared={() => {
-          // The saved data is gone, so the editor must not keep showing it.
-          setLoadout({ ...defaultLoadout });
-        }}
+        config={config}
+        onConfigUpdated={setConfig}
+        pluginCheck={pluginCheck}
+        onRefreshPluginCheck={refreshPluginCheck}
       />
-      <AboutDialog
+
+      <PresetsModal isOpen={showPresets} onClose={() => setShowPresets(false)} />
+
+      <AboutModal
         isOpen={showAbout}
         onClose={() => setShowAbout(false)}
         onOpenTutorial={() => setShowTutorial(true)}
       />
-      <TutorialDialog isOpen={showTutorial} onClose={handleTutorialClose} />
-      <DisclaimerDialog onAccepted={handleDisclaimerAccepted} />
 
-      {/* Plugin Warning Dialog */}
-      {showPluginWarning && pluginCheckResult && (
+      <TutorialModal isOpen={showTutorial} onClose={() => setShowTutorial(false)} />
+
+      <DisclaimerModal onAccepted={handleDisclaimerAccepted} />
+
+      {showPluginPrompt && (
         <Modal
           size="sm"
-          title={<><span className="text-xl">⚠️</span>{t("setup.pluginWarning")}</>}
-          onClose={handleDismissPluginWarning}
+          title={
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400" />
+              <span>{t('setup.pluginWarning')}</span>
+            </span>
+          }
+          onClose={() => setShowPluginPrompt(false)}
           footer={
-            <div className="flex gap-3">
-              <button onClick={handleDismissPluginWarning} className="btn-secondary flex-1">
-                {t("setup.remindLater")}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPluginPrompt(false)}
+                className="btn-secondary"
+              >
+                {t('setup.remindLater')}
               </button>
-              <button onClick={handleDeployFromWarning} className="btn-primary flex-1">
-                {t("setup.deployNow")}
+              <button
+                type="button"
+                onClick={handlePromptDeploy}
+                disabled={deployingPrompt}
+                className="btn-primary"
+              >
+                {deployingPrompt ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <DownloadCloud className="w-3.5 h-3.5" />
+                )}
+                <span>{t('setup.deployNow')}</span>
               </button>
             </div>
           }
         >
-          <div className="space-y-3">
-            <p className="text-sm text-gray-300">
-              {pluginCheckResult.missingFiles.length > 0
-                ? t("status.pluginMissing")
-                : pluginCheckResult.versionMismatch
-                  ? t("status.pluginVersionMismatch")
-                  : !pluginCheckResult.counterstrikesharpInstalled
-                    ? t("setup.cssMissing")
-                    : t("setup.pluginWarningMessage")}
-            </p>
-            {pluginCheckResult.missingFiles.length > 0 && (
-              <div className="text-xs text-red-300 bg-red-500/[0.08] border border-red-500/20 rounded-lg p-2.5">
-                {t("setup.pluginWarningMessage")}
-                <ul className="list-disc list-inside mt-1">
-                  {pluginCheckResult.missingFiles.map(f => <li key={f}>{f}</li>)}
-                </ul>
-              </div>
-            )}
-            {pluginCheckResult.versionMismatch && (
-              <div className="text-xs text-amber-300 bg-amber-500/[0.08] border border-amber-500/20 rounded-lg p-2.5">
-                {t("status.pluginVersionMismatch")}
-                <br />
-                Panel: v{pluginCheckResult.panelVersion} | Deployed: {pluginCheckResult.deployedVersion || t("common.unknown")}
-              </div>
-            )}
-            {!pluginCheckResult.counterstrikesharpInstalled && (
-              <div className="text-xs text-amber-300 bg-amber-500/[0.08] border border-amber-500/20 rounded-lg p-2.5">
-                {t("setup.cssAutoInstall")}
-              </div>
+          <div className="space-y-2.5 text-xs text-slate-300 leading-relaxed">
+            <p>{t('setup.pluginWarningMessage')}</p>
+            {!pluginCheck?.counterstrikesharpInstalled && (
+              <p className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-200">
+                {t('setup.cssMissing')}
+              </p>
             )}
           </div>
         </Modal>
       )}
+
+      <ToastContainer />
     </div>
   );
 }
-
-export default App;

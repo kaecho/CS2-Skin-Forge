@@ -1,8 +1,8 @@
 [package]
 name = "cs2-skin-mod-panel"
-version = "1.8.4"
-description = "CS2 Skin Local Mod - Visual skin customization panel"
-authors = ["CS2-Skin-local-mod"]
+version = "2.0.0"
+description = "CS2 Skin Forge - Tactical cosmetic customization studio for Counter-Strike 2"
+authors = ["CS2-Skin-Forge"]
 edition = "2021"
 
 [lib]

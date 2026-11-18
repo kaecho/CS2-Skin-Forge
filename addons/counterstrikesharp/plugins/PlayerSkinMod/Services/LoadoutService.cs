@@ -15,6 +15,7 @@ public static class LoadoutService
         {
             if (!File.Exists(filePath))
             {
+                playerLoadouts.Clear();
                 logger.LogInformation($"[PlayerSkinMod] Loadout file not found: {filePath} (will use random skins)");
                 return;
             }
@@ -22,12 +23,20 @@ public static class LoadoutService
             var json = File.ReadAllText(filePath);
             if (string.IsNullOrWhiteSpace(json))
             {
-                logger.LogInformation("[PlayerSkinMod] Loadout file is empty");
+                playerLoadouts.Clear();
+                logger.LogInformation("[PlayerSkinMod] Loadout file is empty; cleared cached loadouts");
                 return;
             }
 
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                logger.LogWarning("[PlayerSkinMod] Loadout JSON root is not an object");
+                return;
+            }
+
+            var parsed = new Dictionary<int, PlayerLoadout>();
 
             foreach (var prop in root.EnumerateObject())
             {
@@ -37,61 +46,58 @@ public static class LoadoutService
                     continue;
                 }
 
-                // Parse each slot independently: one malformed slot must not
-                // abort loading the others.
                 try
                 {
                     var loadout = ParseLoadout(prop.Value);
-                    playerLoadouts[slot] = loadout;
-                    logger.LogInformation($"[PlayerSkinMod] Loaded loadout for slot {slot}: knifeCT={loadout.KnifeIndexCt}, knifeT={loadout.KnifeIndexT}, gloveCT={loadout.GloveIndexCt}, gloveT={loadout.GloveIndexT}, agentCT={loadout.AgentModelCt}, agentT={loadout.AgentModelT}, music={loadout.MusicKit}, weaponsCT={loadout.WeaponPaintsCt.Count}, weaponsT={loadout.WeaponPaintsT.Count}, keychains={loadout.WeaponKeychains.Count}, random={loadout.UseRandom}");
+                    parsed[slot] = loadout;
+                    logger.LogInformation(
+                        $"[PlayerSkinMod] Loaded loadout for slot {slot}: knifeCT={loadout.KnifeIndexCt}, knifeT={loadout.KnifeIndexT}, " +
+                        $"gloveCT={loadout.GloveIndexCt}, gloveT={loadout.GloveIndexT}, agentCT={loadout.AgentModelCt}, agentT={loadout.AgentModelT}, " +
+                        $"music={loadout.MusicKit}, pin={loadout.PinId}, weaponsCT={loadout.WeaponPaintsCt.Count}, weaponsT={loadout.WeaponPaintsT.Count}, " +
+                        $"keychains={loadout.WeaponKeychains.Count}, random={loadout.UseRandom}");
                 }
                 catch (Exception ex)
                 {
                     logger.LogError($"[PlayerSkinMod] Failed to parse loadout for slot {slot}: {ex.Message}");
                 }
             }
+
+            // Replace atomically so wiping player_loadout.json to "{}" also clears stale slots
+            playerLoadouts.Clear();
+            foreach (var kv in parsed)
+            {
+                playerLoadouts[kv.Key] = kv.Value;
+            }
         }
         catch (Exception ex)
         {
-            logger.LogError($"[PlayerSkinMod] LoadLoadoutFromFile failed: {ex.Message}");
+            logger.LogError($"[PlayerSkinMod] LoadFromFile failed: {ex.Message}");
         }
     }
 
-    // ── Safe JSON accessors ─────────────────────────────────────────
-    // The loadout file is written by external panel versions old and new;
-    // never assume a field has the expected JSON kind.
-
-    private static int GetInt(JsonElement parent, string name, int fallback)
-    {
-        return parent.TryGetProperty(name, out var el)
-            && el.ValueKind == JsonValueKind.Number
-            && el.TryGetInt32(out var v)
+    private static int GetInt(JsonElement parent, string name, int fallback) =>
+        parent.TryGetProperty(name, out var el)
+        && el.ValueKind == JsonValueKind.Number
+        && el.TryGetInt32(out var v)
             ? v
             : fallback;
-    }
 
-    private static float GetFloat(JsonElement parent, string name, float fallback)
-    {
-        return parent.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number
+    private static float GetFloat(JsonElement parent, string name, float fallback) =>
+        parent.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number
             ? (float)el.GetDouble()
             : fallback;
-    }
 
-    private static ushort GetUShort(JsonElement parent, string name, ushort fallback)
-    {
-        return parent.TryGetProperty(name, out var el)
-            && el.ValueKind == JsonValueKind.Number
-            && el.TryGetUInt16(out var v)
+    private static ushort GetUShort(JsonElement parent, string name, ushort fallback) =>
+        parent.TryGetProperty(name, out var el)
+        && el.ValueKind == JsonValueKind.Number
+        && el.TryGetUInt16(out var v)
             ? v
             : fallback;
-    }
 
-    private static string GetString(JsonElement parent, string name, string fallback)
-    {
-        return parent.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
+    private static string GetString(JsonElement parent, string name, string fallback) =>
+        parent.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
             ? el.GetString() ?? fallback
             : fallback;
-    }
 
     private static PlayerLoadout ParseLoadout(JsonElement el)
     {
@@ -99,7 +105,9 @@ public static class LoadoutService
 
         if (el.TryGetProperty("useRandom", out var useRandomEl)
             && (useRandomEl.ValueKind == JsonValueKind.True || useRandomEl.ValueKind == JsonValueKind.False))
+        {
             loadout.UseRandom = useRandomEl.GetBoolean();
+        }
 
         // Legacy shared knife fields (pre-v1.6.0 panels)
         loadout.KnifeIndex = GetInt(el, "knifeIndex", -1);
@@ -117,7 +125,6 @@ public static class LoadoutService
         loadout.KnifeWearT = GetFloat(el, "knifeWearT", 0.01f);
         loadout.KnifeSeedT = GetInt(el, "knifeSeedT", 0);
 
-        // Backward compat: old shared knife fields → apply to both teams
         if (loadout.KnifeIndexCt < 0 && loadout.KnifeIndexT < 0 && loadout.KnifeIndex >= 0)
         {
             loadout.KnifeIndexCt = loadout.KnifeIndex;
@@ -142,7 +149,6 @@ public static class LoadoutService
         loadout.GloveSeedT = GetInt(el, "gloveSeedT", 0);
         loadout.GloveDefIndexT = GetUShort(el, "gloveDefIndexT", 0);
 
-        // Backward compat: old single glove fields → use for both teams
         if (loadout.GloveIndexCt < 0 && loadout.GloveIndexT < 0)
         {
             var oldIdx = GetInt(el, "gloveIndex", -1);
@@ -161,7 +167,6 @@ public static class LoadoutService
                 loadout.GlovePaintT = oldPaint;
             }
         }
-        // Backward compat: old singular gloveDefIndex (pre-v1.4.0 panels)
         if (loadout.GloveDefIndexCt == 0 && loadout.GloveDefIndexT == 0)
         {
             var oldDef = GetUShort(el, "gloveDefIndex", 0);
@@ -171,7 +176,6 @@ public static class LoadoutService
                 loadout.GloveDefIndexT = oldDef;
             }
         }
-        // For wear/seed backward compat, only apply if old fields exist and new ones are default
         if (el.TryGetProperty("gloveWear", out var oldGloveWearEl) && oldGloveWearEl.ValueKind == JsonValueKind.Number)
         {
             var oldWear = (float)oldGloveWearEl.GetDouble();
@@ -185,13 +189,11 @@ public static class LoadoutService
             if (loadout.GloveSeedT == 0) loadout.GloveSeedT = oldSeed;
         }
 
-        // Separate CT/T agent models
+        // Agents, Music Kit, Collectible Pin
         loadout.AgentModelCt = GetInt(el, "agentModelCt", -1);
         loadout.AgentModelT = GetInt(el, "agentModelT", -1);
-        // Model path for direct lookup (more reliable than index)
         loadout.AgentModelPathCt = GetString(el, "agentModelPathCt", "");
         loadout.AgentModelPathT = GetString(el, "agentModelPathT", "");
-        // Backward compat: if old agentModel exists and new fields don't, use old value for both
         if (loadout.AgentModelCt < 0 && loadout.AgentModelT < 0)
         {
             var oldAgent = GetInt(el, "agentModel", -1);
@@ -203,13 +205,14 @@ public static class LoadoutService
         }
 
         loadout.MusicKit = GetInt(el, "musicKit", -1);
+        loadout.PinId = GetInt(el, "pinId", -1);
 
-        // Legacy shared weapon maps (pre-v1.6.0 panels)
+        // Legacy shared weapon maps
         ParseUShortIntMap(el, "weaponPaints", loadout.WeaponPaints);
         ParseUShortIntMap(el, "weaponSeeds", loadout.WeaponSeeds);
         ParseUShortFloatMap(el, "weaponWears", loadout.WeaponWears);
 
-        // Per-team weapon skins (v1.6.0+)
+        // Per-team weapon skins
         ParseUShortIntMap(el, "weaponPaintsCt", loadout.WeaponPaintsCt);
         ParseUShortIntMap(el, "weaponSeedsCt", loadout.WeaponSeedsCt);
         ParseUShortFloatMap(el, "weaponWearsCt", loadout.WeaponWearsCt);
@@ -217,7 +220,6 @@ public static class LoadoutService
         ParseUShortIntMap(el, "weaponSeedsT", loadout.WeaponSeedsT);
         ParseUShortFloatMap(el, "weaponWearsT", loadout.WeaponWearsT);
 
-        // Backward compat: old shared weapon maps → apply to both teams
         if (loadout.WeaponPaintsCt.Count == 0 && loadout.WeaponPaintsT.Count == 0 && loadout.WeaponPaints.Count > 0)
         {
             foreach (var kv in loadout.WeaponPaints)
@@ -237,13 +239,12 @@ public static class LoadoutService
             }
         }
 
-        // Stickers: { defindex: [ { id, offsetX, offsetY, wear, scale, rotation }, ... ] }
+        // Stickers
         if (el.TryGetProperty("weaponStickers", out var wstEl) && wstEl.ValueKind == JsonValueKind.Object)
         {
             foreach (var ws in wstEl.EnumerateObject())
             {
-                if (!ushort.TryParse(ws.Name, out ushort defIdx)) continue;
-                if (ws.Value.ValueKind != JsonValueKind.Array) continue;
+                if (!ushort.TryParse(ws.Name, out ushort defIdx) || ws.Value.ValueKind != JsonValueKind.Array) continue;
                 var stickerList = new List<StickerInfo>();
                 foreach (var sEl in ws.Value.EnumerateArray())
                 {
@@ -263,13 +264,12 @@ public static class LoadoutService
             }
         }
 
-        // Keychains: { defindex: { id, offsetX, offsetY, offsetZ, seed } }
+        // Keychains
         if (el.TryGetProperty("weaponKeychains", out var wkEl) && wkEl.ValueKind == JsonValueKind.Object)
         {
             foreach (var wk in wkEl.EnumerateObject())
             {
-                if (!ushort.TryParse(wk.Name, out ushort defIdx)) continue;
-                if (wk.Value.ValueKind != JsonValueKind.Object) continue;
+                if (!ushort.TryParse(wk.Name, out ushort defIdx) || wk.Value.ValueKind != JsonValueKind.Object) continue;
                 var kc = new KeychainInfo
                 {
                     Id = (uint)Math.Max(0, GetInt(wk.Value, "id", 0)),
@@ -283,26 +283,24 @@ public static class LoadoutService
             }
         }
 
-        // Nametags: { defindex: "name" }
+        // Nametags
         if (el.TryGetProperty("weaponNametags", out var wnEl) && wnEl.ValueKind == JsonValueKind.Object)
         {
             foreach (var wn in wnEl.EnumerateObject())
             {
-                if (!ushort.TryParse(wn.Name, out ushort defIdx)) continue;
-                if (wn.Value.ValueKind != JsonValueKind.String) continue;
+                if (!ushort.TryParse(wn.Name, out ushort defIdx) || wn.Value.ValueKind != JsonValueKind.String) continue;
                 var name = wn.Value.GetString();
                 if (!string.IsNullOrEmpty(name))
                     loadout.WeaponNametags[defIdx] = name;
             }
         }
 
-        // StatTrak: { defindex: { enabled, count } }
+        // StatTrak
         if (el.TryGetProperty("weaponStatTrak", out var wst2El) && wst2El.ValueKind == JsonValueKind.Object)
         {
             foreach (var ws in wst2El.EnumerateObject())
             {
-                if (!ushort.TryParse(ws.Name, out ushort defIdx)) continue;
-                if (ws.Value.ValueKind != JsonValueKind.Object) continue;
+                if (!ushort.TryParse(ws.Name, out ushort defIdx) || ws.Value.ValueKind != JsonValueKind.Object) continue;
                 var st = new StatTrakInfo
                 {
                     Enabled = ws.Value.TryGetProperty("enabled", out var enEl) && enEl.ValueKind == JsonValueKind.True,
@@ -323,8 +321,7 @@ public static class LoadoutService
         {
             if (!ushort.TryParse(kv.Name, out ushort defIndex)) continue;
             if (kv.Value.ValueKind != JsonValueKind.Number || !kv.Value.TryGetInt32(out var v)) continue;
-            if (v >= 0)
-                target[defIndex] = v;
+            if (v >= 0) target[defIndex] = v;
         }
     }
 

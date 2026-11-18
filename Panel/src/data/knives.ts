@@ -1,3 +1,5 @@
+import { getWeaponDefaultImage } from './weaponImages';
+
 export interface Knife {
   defindex: number;
   name: string;
@@ -5,19 +7,21 @@ export interface Knife {
   codename: string;
 }
 
-import { getWeaponDefaultImage } from './weaponImages';
-
 export function getKnifeImageUrl(defindex: number): string {
   return getWeaponDefaultImage(defindex);
 }
 
-export const knives: Knife[] = [
+/**
+ * Fixed array ordering — index corresponds to knifeIndexCt / knifeIndexT in
+ * player_loadout.json and StaticData.Knives in the C# plugin. Do not reorder.
+ */
+export const knives: readonly Knife[] = [
   { defindex: 500, name: 'Bayonet', nameZh: '刺刀', codename: 'bayonet' },
   { defindex: 503, name: 'Classic Knife', nameZh: '经典匕首', codename: 'css' },
   { defindex: 505, name: 'Flip Knife', nameZh: '折叠刀', codename: 'flip' },
   { defindex: 506, name: 'Gut Knife', nameZh: '穿肠刀', codename: 'gut' },
   { defindex: 507, name: 'Karambit', nameZh: '爪子刀', codename: 'karambit' },
-  { defindex: 508, name: 'M9 Bayonet', nameZh: 'M9刺刀', codename: 'm9_bayonet' },
+  { defindex: 508, name: 'M9 Bayonet', nameZh: 'M9 刺刀', codename: 'm9_bayonet' },
   { defindex: 509, name: 'Huntsman Knife', nameZh: '猎杀者匕首', codename: 'tactical' },
   { defindex: 512, name: 'Falchion Knife', nameZh: '弯刀', codename: 'falchion' },
   { defindex: 514, name: 'Bowie Knife', nameZh: '鲍伊猎刀', codename: 'survival_bowie' },

@@ -1,6 +1,7 @@
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
+using CounterStrikeSharp.API.Modules.Utils;
 using Microsoft.Extensions.Logging;
 using PlayerSkinMod.Data;
 using PlayerSkinMod.Models;
@@ -15,41 +16,36 @@ public static class WeaponService
     private static bool _knifeErrorLogged;
 
     /// <summary>
-    /// Byte signatures for CAttributeList::SetOrAddAttributeValueByName, the
-    /// function every paint/sticker/keychain attribute write goes through.
-    /// Valve recompiles the server binary on most game updates, which moves
-    /// this function and invalidates the signature. That is what silently
-    /// disables gun skins, gloves and knife paints while knife *models*
-    /// (ChangeSubclass) keep working.
-    ///
-    /// Order matters: newest signature first, then the previous build's, so a
-    /// server that has not been updated yet keeps working.
+    /// Byte signatures for CAttributeList::SetOrAddAttributeValueByName.
+    /// Newest CS2 server binary signatures come first, keeping older patterns
+    /// as fallbacks for un-updated local/community hosts.
     /// </summary>
     private static readonly string[] SetAttrSignaturesWindows =
     {
-        // CS2 builds since the September 2026 update (CounterStrikeSharp 1.0.37x)
         "48 89 4C 24 ? 53 41 55 41 56",
-        // CS2 builds before that update
         "40 53 55 41 56 48 81 EC 90 00 00 00",
     };
 
     private static readonly string[] SetAttrSignaturesLinux =
     {
-        // CS2 builds since the September 2026 update (CounterStrikeSharp 1.0.37x)
         "55 48 89 E5 41 57 41 56 41 55 49 89 FD 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85",
-        // CS2 builds before that update
         "55 48 89 E5 41 57 41 56 49 89 FE 41 55 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85",
     };
 
     /// <summary>
-    /// Resolve the attribute setter for the running server binary. Returns
-    /// null when no candidate signature matches, so callers can disable skin
-    /// application instead of invoking a null function pointer.
-    ///
-    /// CounterStrikeSharp swallows the "signature not found" error inside the
-    /// MemoryFunction constructor and hands back a zero handle, so the handle
-    /// has to be checked explicitly.
+    /// Optional CEconItemView::UpdateItemView signature used to force immediate
+    /// glove material republishing without toggling weapon slots.
     /// </summary>
+    private static readonly string[] UpdateItemViewSignaturesWindows =
+    {
+        "48 89 54 24 ? 48 89 4C 24 ? 53 57 48 81 EC ? ? ? ?",
+    };
+
+    private static readonly string[] UpdateItemViewSignaturesLinux =
+    {
+        "55 49 89 F0 48 89 E5 41 57 41 56 49 89 FE",
+    };
+
     public static MemoryFunctionVoid<nint, string, float>? CreateSetAttributeFunction(ILogger? logger)
     {
         var candidates = RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
@@ -63,7 +59,7 @@ public static class WeaponService
                 var function = new MemoryFunctionVoid<nint, string, float>(signature);
                 if (function.Handle == IntPtr.Zero)
                 {
-                    logger?.LogWarning($"[PlayerSkinMod] Signature not present in the server binary: {signature}");
+                    logger?.LogWarning($"[PlayerSkinMod] Signature not present in server binary: {signature}");
                     continue;
                 }
 
@@ -79,6 +75,33 @@ public static class WeaponService
         return null;
     }
 
+    public static MemoryFunctionVoid<nint, nint>? CreateUpdateItemViewFunction(ILogger? logger)
+    {
+        var candidates = RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
+            ? UpdateItemViewSignaturesLinux
+            : UpdateItemViewSignaturesWindows;
+
+        foreach (var signature in candidates)
+        {
+            try
+            {
+                var function = new MemoryFunctionVoid<nint, nint>(signature);
+                if (function.Handle == IntPtr.Zero) continue;
+                logger?.LogInformation($"[PlayerSkinMod] UpdateItemView resolved ({signature})");
+                return function;
+            }
+            catch
+            {
+                // Optional helper; fallback path handles un-matched builds.
+            }
+        }
+
+        return null;
+    }
+
+    public static bool IsKnifeDesignerName(string? name) =>
+        !string.IsNullOrEmpty(name) && (name.Contains("knife") || name == "weapon_bayonet");
+
     public static CCSPlayerController? GetPlayerFromItemServices(CCSPlayer_ItemServices itemServices)
     {
         var pawn = itemServices.Pawn.Value;
@@ -91,11 +114,6 @@ public static class WeaponService
 
     public static float UIntToFloat(uint value) => BitConverter.Int32BitsToSingle((int)value);
 
-    /// <summary>
-    /// The attribute lists the client reads an econ item from. Every write has
-    /// to land in both: a charm or sticker that exists in only one of them
-    /// makes the client fall back to the stock finish for the whole item.
-    /// </summary>
     private static nint[] AttributeListHandles(CEconItemView item) =>
         new[] { item.NetworkedDynamicAttributes.Handle, item.AttributeList.Handle };
 
@@ -138,26 +156,11 @@ public static class WeaponService
             setAttrByName.Invoke(handle, "keychain slot 0 offset x", keychain.OffsetX);
             setAttrByName.Invoke(handle, "keychain slot 0 offset y", keychain.OffsetY);
             setAttrByName.Invoke(handle, "keychain slot 0 offset z", keychain.OffsetZ);
-            // "keychain slot 0 seed" is an integer attribute like the charm id,
-            // so the bits are reinterpreted rather than converted. A plain
-            // (float)seed makes the client read a huge pattern value.
             if (keychain.Seed > 0)
                 setAttrByName.Invoke(handle, "keychain slot 0 seed", UIntToFloat((uint)keychain.Seed));
         }
     }
 
-    /// <summary>
-    /// Apply a paint kit, plus any stickers, charm, nametag and StatTrak, to a
-    /// weapon. Single implementation shared by the GiveNamedItem hook and the
-    /// respawn re-apply pass in the plugin.
-    ///
-    /// Order matters. The client composites one finish per item and caches it,
-    /// so every attribute has to be in place before the state changes that make
-    /// it rebuild: paint and attachments first, then SetStateChanged, then the
-    /// mesh group last (matching Nereziel/cs2-WeaponPaints). A rebuild that
-    /// runs between the paint write and the attachment writes caches a finish
-    /// without the charm, which then never appears.
-    /// </summary>
     public static void ApplySkinToWeapon(
         CEconEntity weapon,
         ushort defIndex,
@@ -194,20 +197,12 @@ public static class WeaponService
                 setAttrByName.Invoke(handle, "set item texture wear", wear);
             }
 
-            // Apply nametag
-            if (!string.IsNullOrEmpty(nametag))
-            {
-                item.CustomName = nametag;
-            }
+            item.CustomName = !string.IsNullOrEmpty(nametag) ? nametag : "";
 
-            // Apply StatTrak. The kill count must be written as raw uint bits
-            // reinterpreted as float ("kill eater" attributes store integers in
-            // float storage). Passing a plain float here makes the client read
-            // garbage bits, which rendered as the capped 99999 display value.
             if (statTrak != null && statTrak.Enabled)
             {
                 uint count = (uint)Math.Max(0, statTrak.Count);
-                item.EntityQuality = 9; // StatTrak quality
+                item.EntityQuality = 9;
                 weapon.FallbackStatTrak = (int)count;
                 Utilities.SetStateChanged(weapon, "CEconEntity", "m_nFallbackStatTrak");
                 foreach (var handle in AttributeListHandles(item))
@@ -218,19 +213,12 @@ public static class WeaponService
             }
             else
             {
-                // Clear a StatTrak quality left over from a previous loadout,
-                // otherwise the client keeps the orange StatTrak counter.
                 item.EntityQuality = 0;
             }
 
             if (stickers != null) ApplyStickers(item, stickers, setAttrByName);
             if (keychain != null) ApplyKeychain(item, keychain, setAttrByName);
 
-            // Mark fallback netvars dirty so they are (re)sent to clients.
-            // Without this, whether the client sees the skin depends on whether the
-            // initial entity snapshot happened to include these values. That is why
-            // skins would intermittently render as the default texture even though
-            // the inspect description showed the custom skin.
             Utilities.SetStateChanged(weapon, "CEconEntity", "m_nFallbackPaintKit");
             Utilities.SetStateChanged(weapon, "CEconEntity", "m_nFallbackSeed");
             Utilities.SetStateChanged(weapon, "CEconEntity", "m_flFallbackWear");
@@ -242,7 +230,6 @@ public static class WeaponService
         }
         catch (Exception ex)
         {
-            // Log only once — this fires per weapon per spawn and would spam.
             if (!_skinErrorLogged)
             {
                 _skinErrorLogged = true;
@@ -251,13 +238,6 @@ public static class WeaponService
         }
     }
 
-    /// <summary>
-    /// Replace the player's knife with the specified knife type and skin.
-    /// Aligned with Nereziel/cs2-WeaponPaints approach:
-    ///   ChangeSubclass → set defindex → apply skin → force slot3
-    /// The slot3 command forces the client to rebuild the view-model,
-    /// which picks up the correct AnimGraph2 for the new knife family.
-    /// </summary>
     public static void ReplaceKnife(
         CCSPlayerController player,
         CCSPlayerPawn pawn,
@@ -279,12 +259,10 @@ public static class WeaponService
                 var w = handle.Value;
                 if (w == null || !w.IsValid) continue;
                 var name = w.DesignerName;
-                if (string.IsNullOrEmpty(name)) continue;
-                if (name != "weapon_knife" && name != "weapon_knife_t") continue;
+                if (!IsKnifeDesignerName(name)) continue;
 
                 bool typeChanged = w.AttributeManager?.Item?.ItemDefinitionIndex != defIndex;
 
-                // ChangeSubclass swaps the weapon's entity class (model + VData)
                 w.AcceptInput("ChangeSubclass", value: defIndex.ToString());
 
                 var item = w.AttributeManager?.Item;
@@ -298,34 +276,31 @@ public static class WeaponService
 
                 AssignItemId(item);
 
-                if (paintKit > 0)
+                int appliedPaint = Math.Max(0, paintKit);
+                w.FallbackPaintKit = appliedPaint;
+                w.FallbackSeed = knifeSeed;
+                w.FallbackWear = knifeWear;
+                Utilities.SetStateChanged(w, "CEconEntity", "m_nFallbackPaintKit");
+                Utilities.SetStateChanged(w, "CEconEntity", "m_nFallbackSeed");
+                Utilities.SetStateChanged(w, "CEconEntity", "m_flFallbackWear");
+
+                if (appliedPaint > 0)
                 {
-                    w.FallbackPaintKit = paintKit;
-                    w.FallbackSeed = knifeSeed;
-                    w.FallbackWear = knifeWear;
-                    Utilities.SetStateChanged(w, "CEconEntity", "m_nFallbackPaintKit");
-                    Utilities.SetStateChanged(w, "CEconEntity", "m_nFallbackSeed");
-                    Utilities.SetStateChanged(w, "CEconEntity", "m_flFallbackWear");
-
-                    setAttrByName.Invoke(item.NetworkedDynamicAttributes.Handle, "set item texture prefab", paintKit);
-                    setAttrByName.Invoke(item.NetworkedDynamicAttributes.Handle, "set item texture seed", (float)knifeSeed);
-                    setAttrByName.Invoke(item.NetworkedDynamicAttributes.Handle, "set item texture wear", knifeWear);
-
-                    setAttrByName.Invoke(item.AttributeList.Handle, "set item texture prefab", paintKit);
-                    setAttrByName.Invoke(item.AttributeList.Handle, "set item texture seed", (float)knifeSeed);
-                    setAttrByName.Invoke(item.AttributeList.Handle, "set item texture wear", knifeWear);
+                    foreach (var attrHandle in AttributeListHandles(item))
+                    {
+                        setAttrByName.Invoke(attrHandle, "set item texture prefab", appliedPaint);
+                        setAttrByName.Invoke(attrHandle, "set item texture seed", (float)knifeSeed);
+                        setAttrByName.Invoke(attrHandle, "set item texture wear", knifeWear);
+                    }
                 }
 
                 Utilities.SetStateChanged(w, "CEconEntity", "m_AttributeManager");
 
-                bool isLegacy = legacyPaints.Contains((defIndex, paintKit));
+                bool isLegacy = appliedPaint > 0 && legacyPaints.Contains((defIndex, appliedPaint));
                 w.AcceptInput("SetBodygroup", value: $"body,{(isLegacy ? 1 : 0)}");
                 Utilities.SetStateChanged(w, "CBaseModelEntity", "m_CBodyComponent");
 
-                // When the knife family changes (e.g. Butterfly → Talon),
-                // force the client to re-select the knife slot so the engine
-                // rebuilds the view-model with the correct animation graph.
-                if (typeChanged && player != null && player.IsValid)
+                if (typeChanged && player.IsValid)
                     player.ExecuteClientCommand("slot3");
 
                 break;
@@ -333,9 +308,6 @@ public static class WeaponService
         }
         catch (Exception ex)
         {
-            // ChangeSubclass runs before the paint attributes, so a failure here
-            // still leaves the knife model swapped and only the paint missing,
-            // which is easy to miss in game. Log it instead of failing silently.
             if (!_knifeErrorLogged)
             {
                 _knifeErrorLogged = true;
@@ -344,22 +316,13 @@ public static class WeaponService
         }
     }
 
-    /// <summary>
-    /// Apply gloves to a player pawn.
-    ///   1. Clear stale attributes
-    ///   2. Set defindex + skin attributes on both attribute lists
-    ///   3. Notify engine via SetStateChanged (critical for rendering)
-    ///   4. Mark Initialized = true
-    ///   5. Bodygroup toggle 0 -> 1 (with 0.2f delay) to force material refresh
-    /// Note: "lastinv" is intentionally NOT used — it can interfere with the
-    /// glove model swap on certain team/model combinations.
-    /// </summary>
     public static void ApplyGloves(
         CCSPlayerController player,
         CCSPlayerPawn pawn,
         ushort defIndex,
         int paintKit,
         MemoryFunctionVoid<nint, string, float> setAttrByName,
+        MemoryFunctionVoid<nint, nint>? updateItemView = null,
         int seed = 0,
         float wear = 0.01f,
         Action<float, Action>? addTimer = null)
@@ -367,58 +330,155 @@ public static class WeaponService
         try
         {
             var item = pawn.EconGloves;
-            if (item == null)
-            {
-                player.PrintToConsole($"[PlayerSkinMod] EconGloves is null for {player.PlayerName}");
-                return;
-            }
+            if (item == null) return;
 
-            // Clear stale attributes from previous glove type
             item.NetworkedDynamicAttributes.Attributes.RemoveAll();
             item.AttributeList.Attributes.RemoveAll();
 
-            // Set glove identity — drives which 3D model + UV layout is used
             item.ItemDefinitionIndex = defIndex;
             AssignItemId(item);
 
-            // Apply skin attributes on BOTH lists (critical for CS2 rendering)
-            setAttrByName.Invoke(item.NetworkedDynamicAttributes.Handle, "set item texture prefab", paintKit);
-            setAttrByName.Invoke(item.NetworkedDynamicAttributes.Handle, "set item texture seed", (float)seed);
-            setAttrByName.Invoke(item.NetworkedDynamicAttributes.Handle, "set item texture wear", wear);
-
-            setAttrByName.Invoke(item.AttributeList.Handle, "set item texture prefab", paintKit);
-            setAttrByName.Invoke(item.AttributeList.Handle, "set item texture seed", (float)seed);
-            setAttrByName.Invoke(item.AttributeList.Handle, "set item texture wear", wear);
-
-            // Notify engine that attributes changed (missing from earlier versions — likely
-            // the root cause of T-side gloves rendering with default textures)
-            Utilities.SetStateChanged(pawn, "CBaseModelEntity", "m_CBodyComponent");
+            foreach (var handle in AttributeListHandles(item))
+            {
+                setAttrByName.Invoke(handle, "set item texture prefab", paintKit);
+                setAttrByName.Invoke(handle, "set item texture seed", (float)seed);
+                setAttrByName.Invoke(handle, "set item texture wear", wear);
+            }
 
             item.Initialized = true;
+            Utilities.SetStateChanged(pawn, "CBaseModelEntity", "m_CBodyComponent");
 
-            // Force glove material/texture refresh via bodygroup toggle.
-            // Set to 0 immediately, toggle to 1 after 0.2f delay.
-            pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,0");
-            if (addTimer != null)
+            bool updatedViaItemView = false;
+            if (updateItemView != null)
             {
-                addTimer(0.2f, () =>
+                try
                 {
-                    if (pawn.IsValid)
-                        pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,1");
-                });
+                    updateItemView.Invoke(item.Handle, IntPtr.Zero);
+                    Utilities.SetStateChanged(player, "CCSPlayerController", "m_pInventoryServices");
+                    updatedViaItemView = true;
+                }
+                catch
+                {
+                    updatedViaItemView = false;
+                }
             }
-            else
+
+            if (!updatedViaItemView)
             {
-                Server.NextFrame(() =>
+                pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,0");
+                if (addTimer != null)
                 {
-                    if (pawn.IsValid)
-                        pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,1");
-                });
+                    addTimer(0.2f, () =>
+                    {
+                        if (pawn.IsValid)
+                            pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,1");
+                    });
+                }
+                else
+                {
+                    Server.NextFrame(() =>
+                    {
+                        if (pawn.IsValid)
+                            pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,1");
+                    });
+                }
             }
         }
         catch (Exception ex)
         {
             player.PrintToConsole($"[PlayerSkinMod] ApplyGloves error: {ex.Message}");
+        }
+    }
+
+    public static void ApplyMusicKit(CCSPlayerController player, int kitId)
+    {
+        if (!player.IsValid || kitId <= 0) return;
+
+        player.MusicKitID = kitId;
+        Utilities.SetStateChanged(player, "CCSPlayerController", "m_iMusicKitID");
+
+        if (player.InventoryServices != null)
+        {
+            player.InventoryServices.MusicID = (ushort)kitId;
+            Utilities.SetStateChanged(player, "CCSPlayerController", "m_pInventoryServices");
+        }
+    }
+
+    public static void ApplyPin(CCSPlayerController player, int pinId)
+    {
+        if (!player.IsValid || player.InventoryServices == null) return;
+
+        player.InventoryServices.Rank[5] = pinId > 0 ? (MedalRank_t)pinId : MedalRank_t.MEDAL_RANK_NONE;
+        Utilities.SetStateChanged(player, "CCSPlayerController", "m_pInventoryServices");
+    }
+
+    /// <summary>
+    /// Re-gives carried firearms on a live player while preserving clip/reserve
+    /// ammo so skin/sticker/charm changes made in the desktop panel appear
+    /// immediately in-game without waiting for the next round respawn.
+    /// </summary>
+    public static void RefreshLiveFirearms(
+        CCSPlayerController player,
+        CCSPlayerPawn pawn,
+        Action<float, Action> addTimer,
+        ILogger? logger = null)
+    {
+        try
+        {
+            if (!player.IsValid || !player.PawnIsAlive || !pawn.IsValid) return;
+            var weapons = pawn.WeaponServices?.MyWeapons;
+            if (weapons == null || weapons.Count == 0) return;
+
+            var toRestore = new List<(string DesignerName, int Clip1, int Reserve)>();
+
+            foreach (var handle in weapons)
+            {
+                var w = handle.Value;
+                if (w == null || !w.IsValid) continue;
+                var dname = w.DesignerName;
+                if (string.IsNullOrEmpty(dname) || !dname.StartsWith("weapon_")) continue;
+                if (IsKnifeDesignerName(dname)) continue;
+
+                ushort defIndex = w.AttributeManager?.Item?.ItemDefinitionIndex ?? 0;
+                if (!StaticData.WeaponDesignerByDefIndex.TryGetValue(defIndex, out var canonicalName))
+                    continue;
+
+                int clip1 = w.Clip1;
+                int reserve = w.ReserveAmmo.Length > 0 ? w.ReserveAmmo[0] : 0;
+                toRestore.Add((canonicalName, clip1, reserve));
+                w.AddEntityIOEvent("Kill", w, null, "", 0.05f);
+            }
+
+            if (toRestore.Count == 0) return;
+
+            addTimer(0.15f, () =>
+            {
+                if (!player.IsValid || !player.PawnIsAlive || pawn.IsValid == false) return;
+                foreach (var (designerName, clip1, reserve) in toRestore)
+                {
+                    try
+                    {
+                        var ptr = player.GiveNamedItem(designerName);
+                        if (ptr == IntPtr.Zero) continue;
+                        var newGun = new CBasePlayerWeapon(ptr);
+                        Server.NextFrame(() =>
+                        {
+                            if (!newGun.IsValid) return;
+                            newGun.Clip1 = clip1;
+                            if (newGun.ReserveAmmo.Length > 0)
+                                newGun.ReserveAmmo[0] = reserve;
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.LogWarning($"[PlayerSkinMod] Restore weapon {designerName} failed: {ex.Message}");
+                    }
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning($"[PlayerSkinMod] RefreshLiveFirearms failed: {ex.Message}");
         }
     }
 

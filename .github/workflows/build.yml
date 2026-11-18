@@ -46,24 +46,25 @@ jobs:
         run: npm ci
         working-directory: ./Panel
 
+      - name: Run frontend unit tests
+        run: npm test
+        working-directory: ./Panel
+
       - name: Setup .NET SDK
-        if: matrix.platform == 'windows-latest'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Build PlayerSkinMod plugin (Windows)
-        if: matrix.platform == 'windows-latest'
+      - name: Build PlayerSkinMod plugin
         shell: bash
         run: |
           dotnet build addons/counterstrikesharp/plugins/PlayerSkinMod/PlayerSkinMod.csproj -c Release
-          mkdir -p addons/counterstrikesharp/plugins/PlayerSkinMod/bin
           cp addons/counterstrikesharp/plugins/PlayerSkinMod/bin/Release/net8.0/PlayerSkinMod.dll addons/counterstrikesharp/plugins/PlayerSkinMod/
-          ls -la addons/counterstrikesharp/plugins/PlayerSkinMod/
+          ls -lh addons/counterstrikesharp/plugins/PlayerSkinMod/PlayerSkinMod.dll
 
-      - name: Create placeholder DLL (non-Windows)
-        if: matrix.platform != 'windows-latest'
-        run: touch addons/counterstrikesharp/plugins/PlayerSkinMod/PlayerSkinMod.dll
+      - name: Run Rust backend tests
+        run: cargo test
+        working-directory: ./Panel/src-tauri
 
       - name: Build Tauri app
         run: npx tauri build --target ${{ matrix.target }}
@@ -107,30 +108,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Build PlayerSkinMod plugin
-        run: |
-          dotnet build addons/counterstrikesharp/plugins/PlayerSkinMod/PlayerSkinMod.csproj -c Release
-          mkdir -p addons/counterstrikesharp/plugins/PlayerSkinMod/bin
-          cp addons/counterstrikesharp/plugins/PlayerSkinMod/bin/Release/net8.0/PlayerSkinMod.dll addons/counterstrikesharp/plugins/PlayerSkinMod/
-          ls -la addons/counterstrikesharp/plugins/PlayerSkinMod/PlayerSkinMod.dll
-
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
-
-      - name: List all artifact files
-        run: |
-          echo "=== All artifact files ==="
-          find artifacts -type f | sort
-          echo ""
-          echo "=== Executable/bundle files (excluding .sig) ==="
-          find artifacts -type f -not -name "*.sig" | sort
 
       - name: Collect release files
         id: collect
@@ -139,7 +120,7 @@ jobs:
           find artifacts -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.dmg" \) -not -name "*.sig" -exec cp {} release-files/ \;
 
           echo "=== Files to release ==="
-          ls -la release-files/
+          ls -lh release-files/
           echo "file_count=$(ls release-files/ | wc -l)" >> $GITHUB_OUTPUT
 
       - name: Rename release files with version
@@ -150,7 +131,6 @@ jobs:
             if [ -f "$f" ]; then
               base="${f%.*}"
               ext="${f##*.}"
-              # Skip rename if version is already in the filename
               if echo "$base" | grep -q "$VERSION"; then
                 echo "Skipping $f (already contains version $VERSION)"
               else
@@ -171,9 +151,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: CS2-Skin-Mod ${{ github.ref_name }}
-          # Release notes are maintained in RELEASE_NOTES.md — update it
-          # before tagging (see CLAUDE.md "Release Process").
+          name: CS2 Skin Forge ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           draft: false
           prerelease: false
