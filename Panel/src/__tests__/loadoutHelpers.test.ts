@@ -24,7 +24,7 @@ import { weapons } from '../data/weapons';
 describe('loadoutHelpers', () => {
   it('migrates legacy pre-v1.6 shared weapon and knife fields to both CT and T', () => {
     const legacy = migrateLoadout({
-      weaponPaints: { 7: 601, 9: 344 },
+      weaponPaints: { 7: 675, 9: 344 },
       weaponWears: { 7: 0.03 },
       knifeIndex: 4,
       knifePaint: 415,
@@ -32,8 +32,8 @@ describe('loadoutHelpers', () => {
       knifeSeed: 387,
     });
 
-    expect(legacy.weaponPaintsCt).toEqual({ 7: 601, 9: 344 });
-    expect(legacy.weaponPaintsT).toEqual({ 7: 601, 9: 344 });
+    expect(legacy.weaponPaintsCt).toEqual({ 7: 675, 9: 344 });
+    expect(legacy.weaponPaintsT).toEqual({ 7: 675, 9: 344 });
     expect(legacy.weaponWearsCt[7]).toBe(0.03);
     expect(legacy.knifeIndexCt).toBe(4);
     expect(legacy.knifeIndexT).toBe(4);
@@ -84,6 +84,8 @@ describe('loadoutHelpers', () => {
     expect(clampWear(0.001, 0.06, 0.8)).toBe(0.06);
     expect(clampWear(0.95, 0.06, 0.8)).toBe(0.8);
     expect(clampWear(0.123456, 0, 1)).toBe(0.1235);
+    expect(clampWear(0, 0, 1)).toBe(0.001);
+    expect(clampWear(Number.NaN, 0, 1)).toBe(0.001);
     expect(clampSeed(1500)).toBe(1000);
     expect(clampSeed(-20)).toBe(0);
 
@@ -106,6 +108,61 @@ describe('loadoutHelpers', () => {
     expect(stats.tWeapons).toBeGreaterThan(25);
     expect(rolled.knifeIndexCt).toBeGreaterThanOrEqual(0);
     expect(rolled.gloveIndexCt).toBeGreaterThanOrEqual(0);
+  });
+
+  it('drops weapon paint combos the current CS2 catalog does not contain', () => {
+    // 601 is AUG | Syd Mead: a stale loadout can hold it under AK-47 (7) because an
+    // older panel build had weapon defindexes mixed up. Painting it on the AK is
+    // what CS2 renders as a corrupted texture, so migration must drop it.
+    const migrated = migrateLoadout({
+      weaponPaintsCt: { 7: 601, 9: 344, 9999: 5 },
+      weaponWearsCt: { 7: 0, 9: 0.02 },
+      weaponSeedsCt: { 7: 5000 },
+    });
+
+    expect(migrated.weaponPaintsCt).toEqual({ 9: 344 });
+    expect(migrated.weaponWearsCt[9]).toBe(0.02);
+    expect(migrated.weaponWearsCt[7]).toBeUndefined();
+    expect(migrated.weaponSeedsCt).toEqual({});
+  });
+
+  it('repairs finishes saved by pre-v2.0 panels with mixed-up shotgun DefIndexes', () => {
+    // v1.8.x saved Negev under 25, Nova under 28 and XM1014 under 35.
+    const migrated = migrateLoadout({
+      weaponPaintsCt: { 25: 144, 28: 62, 35: 42 }, // Negev | Wall Bang, Nova | Bloomstick, XM1014 | Blue Steel
+      weaponWearsCt: { 25: 0.1, 28: 0.2, 35: 0.3 },
+    });
+
+    expect(migrated.weaponPaintsCt).toEqual({ 25: 42, 28: 144, 35: 62 });
+    expect(migrated.weaponWearsCt[25]).toBe(0.3);
+    expect(migrated.weaponWearsCt[28]).toBe(0.1);
+    expect(migrated.weaponWearsCt[35]).toBe(0.2);
+
+    // Correctly saved entries are left untouched.
+    const current = migrateLoadout({ weaponPaintsCt: { 25: 42, 28: 144, 35: 62 } });
+    expect(current.weaponPaintsCt).toEqual({ 25: 42, 28: 144, 35: 62 });
+  });
+
+  it('keeps glove and knife selections consistent with the catalog', () => {
+    const migrated = migrateLoadout({
+      gloveIndexCt: 1, // Sport Gloves
+      gloveDefIndexCt: 5032, // Hand Wraps -> defindex wins
+      glovePaintCt: 10084,
+      gloveWearCt: 0.02,
+      gloveIndexT: 99,
+      gloveDefIndexT: 0,
+      glovePaintT: 0,
+      knifeIndexCt: 4,
+      knifePaintCt: 415,
+    });
+
+    expect(migrated.gloveDefIndexCt).toBe(5032);
+    expect(migrated.gloveIndexCt).toBe(3); // Hand Wraps is index 3 in the panel catalog
+    expect(migrated.glovePaintCt).toBe(10084);
+    expect(migrated.gloveIndexT).toBe(-1);
+    expect(migrated.glovePaintT).toBe(-1);
+    expect(migrated.knifeIndexCt).toBe(4);
+    expect(migrated.knifePaintCt).toBe(415);
   });
 });
 

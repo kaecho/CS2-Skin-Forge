@@ -16,7 +16,7 @@ namespace PlayerSkinMod;
 public class PlayerSkinModPlugin : BasePlugin
 {
     public override string ModuleName        => "PlayerSkinMod";
-    public override string ModuleVersion     => "2.0.0";
+    public override string ModuleVersion     => "2.0.1";
     public override string ModuleAuthor      => "CS2-Skin-Forge";
     public override string ModuleDescription => "Customize weapon skins, knives, gloves, agents, music kits, stickers, charms, and collectible pins locally";
 
@@ -28,7 +28,6 @@ public class PlayerSkinModPlugin : BasePlugin
 
     private bool _handlingMvp;
     private MemoryFunctionVoid<nint, string, float>? _setAttrByName;
-    private MemoryFunctionVoid<nint, nint>? _updateItemView;
     private FileSystemWatcher? _loadoutWatcher;
     private long _lastReloadTicks;
     private string _loadoutFilePath = "";
@@ -60,7 +59,6 @@ public class PlayerSkinModPlugin : BasePlugin
         }
 
         _setAttrByName = WeaponService.CreateSetAttributeFunction(Logger);
-        _updateItemView = WeaponService.CreateUpdateItemViewFunction(Logger);
 
         if (_setAttrByName == null)
         {
@@ -234,36 +232,15 @@ public class PlayerSkinModPlugin : BasePlugin
         int knifePaintSel = isCT ? loadout.KnifePaintCt : loadout.KnifePaintT;
         int knifeSeedSel = isCT ? loadout.KnifeSeedCt : loadout.KnifeSeedT;
         float knifeWearSel = isCT ? loadout.KnifeWearCt : loadout.KnifeWearT;
-        int knifeIdx = knifeIndexSel >= 0
-            ? Math.Min(knifeIndexSel, StaticData.Knives.Length - 1)
+        int knifeIdx = knifeIndexSel >= 0 && knifeIndexSel < StaticData.Knives.Length
+            ? knifeIndexSel
             : _rng.Next(StaticData.Knives.Length);
         int knifePaint = knifePaintSel >= 0
             ? knifePaintSel
             : StaticData.KnifePaints[_rng.Next(StaticData.KnifePaints.Length)];
         var knife = StaticData.Knives[knifeIdx];
 
-        ushort gloveDefIndex;
-        int glovePaint;
-        int gloveSeed;
-        float gloveWear;
-        if (isCT)
-        {
-            gloveDefIndex = loadout.GloveDefIndexCt > 0
-                ? loadout.GloveDefIndexCt
-                : StaticData.GloveTypes[loadout.GloveIndexCt >= 0 ? Math.Min(loadout.GloveIndexCt, StaticData.GloveTypes.Length - 1) : _rng.Next(StaticData.GloveTypes.Length)];
-            glovePaint = loadout.GlovePaintCt >= 0 ? loadout.GlovePaintCt : PickRandomGlovePaint(gloveDefIndex);
-            gloveSeed = loadout.GloveSeedCt;
-            gloveWear = loadout.GloveWearCt;
-        }
-        else
-        {
-            gloveDefIndex = loadout.GloveDefIndexT > 0
-                ? loadout.GloveDefIndexT
-                : StaticData.GloveTypes[loadout.GloveIndexT >= 0 ? Math.Min(loadout.GloveIndexT, StaticData.GloveTypes.Length - 1) : _rng.Next(StaticData.GloveTypes.Length)];
-            glovePaint = loadout.GlovePaintT >= 0 ? loadout.GlovePaintT : PickRandomGlovePaint(gloveDefIndex);
-            gloveSeed = loadout.GloveSeedT;
-            gloveWear = loadout.GloveWearT;
-        }
+        ResolveGloveSelection(loadout, isCT, out ushort gloveDefIndex, out int glovePaint, out int gloveSeed, out float gloveWear);
 
         Server.NextFrame(() =>
         {
@@ -289,6 +266,11 @@ public class PlayerSkinModPlugin : BasePlugin
             if (liveHotReload)
             {
                 WeaponService.RefreshLiveFirearms(player, pawn, (d, cb) => AddTimer(d, cb), Logger);
+                AddTimer(0.55f, () =>
+                {
+                    if (player.IsValid && pawn.IsValid)
+                        WeaponService.ReapplyHeldWeaponBodygroups(pawn, _legacyPaints, Logger);
+                });
             }
             else
             {
@@ -305,6 +287,38 @@ public class PlayerSkinModPlugin : BasePlugin
     {
         var matching = StaticData.Gloves.Where(g => g.DefIndex == gloveDefIndex).Select(g => g.PaintKit).ToArray();
         return matching.Length > 0 ? matching[_rng.Next(matching.Length)] : StaticData.Gloves[0].PaintKit;
+    }
+
+    /// <summary>
+    /// Resolves the team's glove selection. A cleared glove (no defindex and no panel
+    /// index) resolves to defindex 0 so the plugin restores the agent's default hands
+    /// instead of rolling a random glove the user never chose.
+    /// </summary>
+    private void ResolveGloveSelection(
+        PlayerLoadout loadout,
+        bool isCT,
+        out ushort defIndex,
+        out int paint,
+        out int seed,
+        out float wear)
+    {
+        int indexSel = isCT ? loadout.GloveIndexCt : loadout.GloveIndexT;
+        ushort defSel = isCT ? loadout.GloveDefIndexCt : loadout.GloveDefIndexT;
+        int paintSel = isCT ? loadout.GlovePaintCt : loadout.GlovePaintT;
+        seed = isCT ? loadout.GloveSeedCt : loadout.GloveSeedT;
+        wear = isCT ? loadout.GloveWearCt : loadout.GloveWearT;
+
+        if (defSel == 0 && indexSel >= 0 && indexSel < StaticData.GloveTypes.Length)
+        {
+            // Pre-v1.4.4 loadouts only stored the panel array index; the plugin's
+            // GloveTypes pool uses the same ordering, so map it to the defindex.
+            defSel = StaticData.GloveTypes[indexSel];
+        }
+
+        defIndex = defSel;
+        paint = defIndex > 0 ? paintSel : -1;
+        if (defIndex > 0 && paint < 0)
+            paint = PickRandomGlovePaint(defIndex);
     }
 
     [GameEventHandler]
@@ -397,7 +411,17 @@ public class PlayerSkinModPlugin : BasePlugin
             return;
 
         WeaponService.ReplaceKnife(player, pawn, knifeDefIndex, knifePaintKit, _legacyPaints, _setAttrByName, knifeSeed, knifeWear, Logger);
-        WeaponService.ApplyGloves(player, pawn, gloveDefIndex, glovePaintKit, _setAttrByName, _updateItemView, gloveSeed, gloveWear, (delay, cb) => AddTimer(delay, cb));
+        WeaponService.ApplyGloves(player, pawn, gloveDefIndex, glovePaintKit, _setAttrByName, gloveSeed, gloveWear, (delay, cb) => AddTimer(delay, cb), Logger);
+
+        // The glove refresh rebuilds the player viewmodel, and CS2 resets carried
+        // weapon mesh groups while doing that. Re-apply the legacy/new bodygroup
+        // afterwards, otherwise a legacy-model skin is drawn on the CS2 mesh and
+        // looks like a corrupted texture.
+        AddTimer(0.45f, () =>
+        {
+            if (player.IsValid && pawn.IsValid)
+                WeaponService.ReapplyHeldWeaponBodygroups(pawn, _legacyPaints, Logger);
+        });
     }
 
     private HookResult OnGiveNamedItemPost(DynamicHook hook)
@@ -471,26 +495,13 @@ public class PlayerSkinModPlugin : BasePlugin
             || (statTrak != null && statTrak.Enabled);
 
         int paint;
-        if (paints.TryGetValue(defIndex, out int selectedPaint))
+        if (!TryGetConfiguredPaint(paints, defIndex, out paint))
         {
-            paint = selectedPaint;
-        }
-        else if (loadout.UseRandom && StaticData.GunPaints.TryGetValue(defIndex, out int[]? gunPaints) && gunPaints.Length > 0)
-        {
-            var key = (slot, defIndex);
-            if (!_playerGunPaints.TryGetValue(key, out paint))
+            if (!TryGetRandomPaint(slot, defIndex, loadout.UseRandom, out paint))
             {
-                paint = gunPaints[_rng.Next(gunPaints.Length)];
-                _playerGunPaints[key] = paint;
+                if (!hasAttachments) return;
+                paint = 0;
             }
-        }
-        else if (hasAttachments)
-        {
-            paint = 0;
-        }
-        else
-        {
-            return;
         }
 
         int seed = seeds.TryGetValue(defIndex, out int s) ? s : 0;
@@ -499,6 +510,50 @@ public class PlayerSkinModPlugin : BasePlugin
         WeaponService.ApplySkinToWeapon(
             weapon, defIndex, paint, _legacyPaints, _setAttrByName,
             seed, wear, (uint)steamId, nametag, statTrak, stickers, keychain, Logger);
+    }
+
+    /// <summary>
+    /// Reads the finish configured for this weapon. Entries saved by a v1.8.x panel
+    /// used another DefIndex for Negev/Nova/XM1014, so a value that is not a finish
+    /// of this weapon is looked up in the slot the old panel used instead of being
+    /// painted onto the mesh (which CS2 renders as a scrambled texture).
+    /// </summary>
+    private static bool TryGetConfiguredPaint(Dictionary<ushort, int> paints, ushort defIndex, out int paint)
+    {
+        paint = 0;
+        if (paints.TryGetValue(defIndex, out int selectedPaint)
+            && (selectedPaint == 0 || WeaponService.IsValidWeaponPaint(defIndex, selectedPaint)))
+        {
+            paint = selectedPaint;
+            return true;
+        }
+
+        // v1.8.x panel mapping: Negev was 25, Nova was 28, XM1014 was 35.
+        ushort legacyKey = defIndex switch
+        {
+            25 => 35, // XM1014 entry saved under 35
+            28 => 25, // Negev entry saved under 25
+            35 => 28, // Nova entry saved under 28
+            _ => 0,
+        };
+
+        return legacyKey != 0
+            && paints.TryGetValue(legacyKey, out paint)
+            && WeaponService.IsValidWeaponPaint(defIndex, paint);
+    }
+
+    private bool TryGetRandomPaint(int slot, ushort defIndex, bool useRandom, out int paint)
+    {
+        paint = 0;
+        if (!useRandom || !StaticData.GunPaints.TryGetValue(defIndex, out int[]? gunPaints) || gunPaints.Length == 0)
+            return false;
+
+        var key = (slot, defIndex);
+        if (_playerGunPaints.TryGetValue(key, out paint)) return true;
+
+        paint = gunPaints[_rng.Next(gunPaints.Length)];
+        _playerGunPaints[key] = paint;
+        return true;
     }
 
     [GameEventHandler]

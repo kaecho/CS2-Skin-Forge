@@ -31,10 +31,17 @@ export function getWearTier(wear: number): WearTierInfo {
   return WEAR_TIERS[4];
 }
 
+/** Lowest wear value the in-game renderer composites reliably. */
+export const MIN_WEAR = 0.001;
+
 export function clampWear(value: number, minFloat = 0, maxFloat = 1): number {
-  if (!Number.isFinite(value)) return Math.max(0.0001, minFloat);
-  const lo = Math.max(0, Math.min(1, minFloat));
-  const hi = Math.max(lo, Math.min(1, maxFloat));
+  // CS2 renders a fallback wear of exactly 0 as the stock texture on some
+  // weapons, so the studio never saves anything below MIN_WEAR.
+  const safeMin = Number.isFinite(minFloat) ? minFloat : 0;
+  const safeMax = Number.isFinite(maxFloat) ? maxFloat : 1;
+  const lo = Math.min(0.9999, Math.max(MIN_WEAR, safeMin));
+  const hi = Math.max(lo, Math.min(1, safeMax));
+  if (!Number.isFinite(value)) return lo;
   return Number(Math.min(hi, Math.max(lo, value)).toFixed(4));
 }
 
@@ -90,6 +97,203 @@ export function createDefaultLoadout(): Loadout {
   };
 }
 
+// ── Loadout validation ────────────────────────────────────────────────
+// The saved loadout is plain JSON and can contain weapon/skin pairs that do
+// not exist in the current catalog. The most common source is a file saved by
+// an older panel build (v1.8.x had XM1014/Negev/Nova defindexes mixed up) or a
+// hand-edited export. The plugin would paint such a kit onto the wrong weapon,
+// which CS2 renders as a scrambled texture. Drop invalid entries at load time
+// so the studio and the in-game result always agree.
+
+function isValidWeaponPaint(defindex: number, paintId: number): boolean {
+  if (!Number.isInteger(paintId) || paintId <= 0) return false;
+  const pool = weaponPaints[defindex];
+  return Array.isArray(pool) && pool.some((p) => p.id === paintId);
+}
+
+interface SanitizedWeaponMaps {
+  paints: Record<number, number>;
+  wears: Record<number, number>;
+  seeds: Record<number, number>;
+}
+
+/**
+ * v1.8.x panels listed Negev as DefIndex 25, Nova as 28 and XM1014 as 35, while
+ * CS2 (and the current panel) use XM1014=25, Negev=28, Nova=35. A loadout saved by
+ * such a build therefore stores each finish under a different weapon's DefIndex;
+ * the plugin painted that kit onto the wrong gun and CS2 rendered it as a broken
+ * texture. Move the finish to the weapon that actually owns it.
+ */
+const LEGACY_SHOTGUN_DEFINDEX_REMAP: ReadonlyArray<readonly [number, number]> = [
+  [25, 28], // old "Negev" slot -> real Negev
+  [28, 35], // old "Nova" slot -> real Nova
+  [35, 25], // old "XM1014" slot -> real XM1014
+];
+
+function repairLegacyShotgunDefindexes(
+  paints: Record<number, number>,
+  wears: Record<number, number>,
+  seeds: Record<number, number>,
+): void {
+  interface Move {
+    from: number;
+    to: number;
+    paint: number;
+    wear?: number;
+    seed?: number;
+  }
+
+  const moves: Move[] = [];
+  for (const [from, to] of LEGACY_SHOTGUN_DEFINDEX_REMAP) {
+    const paint = paints[from];
+    if (paint === undefined) continue;
+    // Already a valid finish for this weapon: the save file uses current DefIndexes.
+    if (weaponPaints[from]?.some((p) => p.id === paint)) continue;
+    // Not a finish the rotated weapon owns either: leave it to the sanitizer.
+    if (!weaponPaints[to]?.some((p) => p.id === paint)) continue;
+    moves.push({ from, to, paint, wear: wears[from], seed: seeds[from] });
+  }
+  if (moves.length === 0) return;
+
+  // The three slots form a cycle, so clear every source first.
+  for (const move of moves) {
+    delete paints[move.from];
+    delete wears[move.from];
+    delete seeds[move.from];
+  }
+  for (const move of moves) {
+    if (paints[move.to] !== undefined) continue;
+    paints[move.to] = move.paint;
+    if (move.wear !== undefined) wears[move.to] = move.wear;
+    if (move.seed !== undefined) seeds[move.to] = move.seed;
+  }
+}
+
+function sanitizeWeaponMaps(
+  paints: Record<number, number>,
+  wears: Record<number, number>,
+  seeds: Record<number, number>,
+): SanitizedWeaponMaps {
+  const cleanPaints: Record<number, number> = {};
+  const cleanWears: Record<number, number> = {};
+  const cleanSeeds: Record<number, number> = {};
+
+  for (const [rawDefindex, rawPaint] of Object.entries(paints)) {
+    const defindex = Number(rawDefindex);
+    const paintId = Number(rawPaint);
+    if (!Number.isInteger(defindex) || !weaponPaints[defindex]) continue;
+    if (!isValidWeaponPaint(defindex, paintId)) continue;
+
+    const paint = weaponPaints[defindex].find((p) => p.id === paintId);
+    cleanPaints[defindex] = paintId;
+    cleanWears[defindex] = clampWear(
+      Number(wears[defindex]),
+      paint?.minFloat ?? 0,
+      paint?.maxFloat ?? 1,
+    );
+    const rawSeed = seeds[defindex];
+    const seed = Number(rawSeed);
+    if (rawSeed !== undefined && rawSeed !== null && Number.isFinite(seed)) {
+      cleanSeeds[defindex] = clampSeed(seed);
+    }
+  }
+
+  return { paints: cleanPaints, wears: cleanWears, seeds: cleanSeeds };
+}
+
+interface SanitizedKnife {
+  index: number;
+  paint: number;
+  wear: number;
+  seed: number;
+}
+
+function sanitizeKnife(index: number, paintId: number, wear: number, seed: number): SanitizedKnife {
+  const idx = Number(index);
+  const pid = Number(paintId);
+  const safeWear = Number(wear);
+  const safeSeed = clampSeed(Number(seed));
+  if (!Number.isInteger(idx) || idx < 0 || idx >= knives.length) {
+    return { index: -1, paint: -1, wear: clampWear(safeWear), seed: safeSeed };
+  }
+
+  const pool = knifeSkinsByType[knives[idx].defindex] ?? [];
+  const chosen = pool.find((p) => p.id === pid);
+  return {
+    index: idx,
+    paint: chosen ? chosen.id : -1,
+    wear: clampWear(safeWear, chosen?.minFloat ?? 0, chosen?.maxFloat ?? 1),
+    seed: safeSeed,
+  };
+}
+
+interface SanitizedGlove {
+  index: number;
+  defindex: number;
+  paint: number;
+  wear: number;
+  seed: number;
+}
+
+function sanitizeGlove(
+  index: number,
+  defindex: number,
+  paintId: number,
+  wear: number,
+  seed: number,
+): SanitizedGlove {
+  const idx = Number(index);
+  const def = Number(defindex);
+  const pid = Number(paintId);
+  const safeWear = Number(wear);
+  const safeSeed = clampSeed(Number(seed));
+
+  // The defindex is authoritative; the array index is kept in sync for the editor UI.
+  let glove = gloves.find((g) => g.defindex === def);
+  if (!glove && Number.isInteger(idx) && idx >= 0 && idx < gloves.length) {
+    glove = gloves[idx];
+  }
+  if (!glove) {
+    return { index: -1, defindex: 0, paint: -1, wear: clampWear(safeWear), seed: safeSeed };
+  }
+
+  if (!Number.isInteger(pid) || pid <= 0) {
+    // No finish picked yet: keep the glove type and let the plugin roll a finish.
+    return {
+      index: gloves.indexOf(glove),
+      defindex: glove.defindex,
+      paint: -1,
+      wear: clampWear(safeWear, 0.06, 0.8),
+      seed: safeSeed,
+    };
+  }
+
+  const chosen = glove.paints.find((p) => p.id === pid);
+  return {
+    index: gloves.indexOf(glove),
+    defindex: glove.defindex,
+    paint: chosen ? chosen.id : -1,
+    wear: clampWear(safeWear, chosen?.minFloat ?? 0.06, chosen?.maxFloat ?? 0.8),
+    seed: safeSeed,
+  };
+}
+
+interface SanitizedAgent {
+  index: number;
+  path: string;
+}
+
+function sanitizeAgent(index: number, path: string, pool: readonly { model: string }[]): SanitizedAgent {
+  const idx = Number(index);
+  const normalizedPath = String(path ?? '').replace(/\\/g, '/');
+  const byPath = pool.findIndex((a) => a.model.replace(/\\/g, '/') === normalizedPath);
+  if (byPath >= 0) return { index: byPath, path: pool[byPath].model };
+  if (Number.isInteger(idx) && idx >= 0 && idx < pool.length) {
+    return { index: idx, path: pool[idx].model };
+  }
+  return { index: -1, path: '' };
+}
+
 /**
  * Normalizes and migrates any saved/imported partial loadout object (including
  * pre-v1.6 shared weapon/knife maps) into a complete strongly-typed Loadout.
@@ -138,6 +342,72 @@ export function migrateLoadout(saved: Partial<Loadout> | null | undefined): Load
     merged.knifeWearT = merged.knifeWear;
     merged.knifeSeedCt = merged.knifeSeed;
     merged.knifeSeedT = merged.knifeSeed;
+  }
+
+  // Recover finishes saved under the pre-v2.0 shotgun DefIndex mixup, then drop
+  // anything the current CS2 catalog cannot resolve, so a migrated loadout never
+  // asks the plugin to paint a kit onto a weapon it does not belong to.
+  repairLegacyShotgunDefindexes(merged.weaponPaintsCt, merged.weaponWearsCt, merged.weaponSeedsCt);
+  repairLegacyShotgunDefindexes(merged.weaponPaintsT, merged.weaponWearsT, merged.weaponSeedsT);
+
+  const ct = sanitizeWeaponMaps(merged.weaponPaintsCt, merged.weaponWearsCt, merged.weaponSeedsCt);
+  merged.weaponPaintsCt = ct.paints;
+  merged.weaponWearsCt = ct.wears;
+  merged.weaponSeedsCt = ct.seeds;
+
+  const t = sanitizeWeaponMaps(merged.weaponPaintsT, merged.weaponWearsT, merged.weaponSeedsT);
+  merged.weaponPaintsT = t.paints;
+  merged.weaponWearsT = t.wears;
+  merged.weaponSeedsT = t.seeds;
+
+  const knifeCt = sanitizeKnife(merged.knifeIndexCt, merged.knifePaintCt, merged.knifeWearCt, merged.knifeSeedCt);
+  merged.knifeIndexCt = knifeCt.index;
+  merged.knifePaintCt = knifeCt.paint;
+  merged.knifeWearCt = knifeCt.wear;
+  merged.knifeSeedCt = knifeCt.seed;
+
+  const knifeT = sanitizeKnife(merged.knifeIndexT, merged.knifePaintT, merged.knifeWearT, merged.knifeSeedT);
+  merged.knifeIndexT = knifeT.index;
+  merged.knifePaintT = knifeT.paint;
+  merged.knifeWearT = knifeT.wear;
+  merged.knifeSeedT = knifeT.seed;
+
+  const gloveCt = sanitizeGlove(
+    merged.gloveIndexCt,
+    merged.gloveDefIndexCt,
+    merged.glovePaintCt,
+    merged.gloveWearCt,
+    merged.gloveSeedCt,
+  );
+  merged.gloveIndexCt = gloveCt.index;
+  merged.gloveDefIndexCt = gloveCt.defindex;
+  merged.glovePaintCt = gloveCt.paint;
+  merged.gloveWearCt = gloveCt.wear;
+  merged.gloveSeedCt = gloveCt.seed;
+
+  const gloveT = sanitizeGlove(
+    merged.gloveIndexT,
+    merged.gloveDefIndexT,
+    merged.glovePaintT,
+    merged.gloveWearT,
+    merged.gloveSeedT,
+  );
+  merged.gloveIndexT = gloveT.index;
+  merged.gloveDefIndexT = gloveT.defindex;
+  merged.glovePaintT = gloveT.paint;
+  merged.gloveWearT = gloveT.wear;
+  merged.gloveSeedT = gloveT.seed;
+
+  const agentCt = sanitizeAgent(merged.agentModelCt, merged.agentModelPathCt, agentModels.ct);
+  merged.agentModelCt = agentCt.index;
+  merged.agentModelPathCt = agentCt.path;
+
+  const agentT = sanitizeAgent(merged.agentModelT, merged.agentModelPathT, agentModels.t);
+  merged.agentModelT = agentT.index;
+  merged.agentModelPathT = agentT.path;
+
+  if (!Number.isFinite(merged.musicKit) || !musicKits.some((k) => k.id === merged.musicKit)) {
+    merged.musicKit = -1;
   }
 
   return merged;

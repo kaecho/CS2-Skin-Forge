@@ -2,7 +2,7 @@
   "PluginProfile": {
     "Name": "PlayerSkinMod",
     "DisplayName": "CS2 Skin Forge",
-    "Version": "2.0.0",
+    "Version": "2.0.1",
     "Author": "CS2-Skin-Forge",
     "Description": "Customize weapon skins, knives, gloves, agents, music kits, stickers, charms, and collectible pins locally",
     "MinimumCounterStrikeSharpVersion": "1.0.0",

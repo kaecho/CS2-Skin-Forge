@@ -1,3 +1,71 @@
+# CS2 Skin Forge v2.0.1
+
+Fixes for the CS2 1.41.9.7 / 1.41.9.8 renderer changes, plus loadout validation so stale save data can no longer paint the wrong texture.
+
+## What's Fixed in v2.0.1
+
+### Gloves no longer update in game after the CS2 update
+Current CS2 builds keep the agent's built-in hands in front of the econ glove until the player viewmodel is rebuilt and the model's `first_or_third_person` bodygroup is set to `1` (the choice that hides the default gloves). v2.0.0 tried to republish the glove with a raw engine call instead, so the client kept rendering the old or stock pair. Gloves are now applied the same way the game equips inventory gloves: attributes on both lists, `lastinv` to rebuild the viewmodel, then the `first_or_third_person` `0 → 1` transition.
+
+- Picking a different glove family/finish now shows up immediately (spawn, live hot-reload and `skin_reload`).
+- Clearing a glove in the studio now restores the agent's default hands instead of silently randomizing another glove.
+- Gloves no longer leave the default hands visible on teammates' models.
+
+### Weapon skins rendering with scrambled / wrong textures
+Three separate causes are addressed:
+
+- **Stale loadouts were painted onto the wrong weapon.** The v2.0.0 panel corrected the XM1014 (`25`), Negev (`28`) and Nova (`35`) DefIndexes, so loadouts saved by a v1.8.x panel hold those finishes under another weapon's DefIndex; the plugin applied them anyway and CS2 composited the kit over the wrong UVs. The studio now detects that mix-up and moves each finish back to the weapon that owns it, and any remaining invalid pair is dropped while loading. The plugin independently ignores kits that are not part of the weapon's own (`defindex`, paint) pool.
+- **Wear `0` does not render.** The CSFloat-style wear bar allowed saving `0.00`; CS2 falls back to the stock texture on some weapons at exactly `0`. Wear is clamped to `≥ 0.001` in the studio and in the plugin.
+- **The legacy/new mesh group was reset by the glove refresh.** CS2 rebuilds the player viewmodel when gloves are applied and resets carried weapons' `body` bodygroup in the process, so legacy-model skins were drawn on the CS2 mesh. The plugin now re-applies each carried weapon's bodygroup after every glove refresh and live reload.
+
+### Live hot-reload no longer deletes the Zeus x27
+`weapon_taser` sits in the knife gear slot; the live refresh killed it and never gave it back. The taser is now skipped by the refresh.
+
+### Studio
+- Saved/imported loadouts are validated against the current catalog on load: the pre-v2.0 XM1014/Negev/Nova DefIndex mix-up is repaired automatically, and invalid weapon ↔ paint pairs, unknown DefIndexes, out-of-range knife/glove/agent indexes and stale glove paints are cleaned up before they reach the plugin.
+- Wear is never saved below `0.001`, including when importing a hand-edited JSON file.
+
+## Upgrading from v2.0.0
+1. Install the v2.0.1 panel (or rebuild from source).
+2. Open **Settings** and click **Deploy / Update CS2 Plugin** so `PlayerSkinMod.dll` v2.0.1 is deployed.
+3. Open the studio once and press `Ctrl+S` (or **Apply to CS2**) to re-save the loadout — this cleans any invalid weapon ↔ skin pairs left over from an older panel build.
+
+---
+
+# 中文更新说明 (v2.0.1)
+
+本次更新适配 CS2 1.41.9.7 / 1.41.9.8 的渲染改动，并加入装备数据校验，避免旧存档把错误的涂装打到别的枪上。
+
+## v2.0.1 修复内容
+
+### 手套在游戏内无法更换
+新版 CS2 在玩家视图模型重建之前，会一直显示探员自带的默认手套；必须同时把玩家模型的 `first_or_third_person` bodygroup 设为 `1`（隐藏默认手套）才能看到经济手套。v2.0.0 改用了引擎内部调用尝试刷新，结果客户端仍然显示旧手套或原版手套。现在改为与游戏装备库存手套完全一致的流程：写入两个属性列表 → `lastinv` 重建视图模型 → `first_or_third_person` 从 `0` 切到 `1`。
+
+- 在面板中更换手套系列/涂装后，重生、实时热更新和 `skin_reload` 都会立即生效。
+- 在面板中「清除」手套后，游戏内会恢复探员默认手部，而不会再随机换一副手套。
+- 其他玩家视角中也不会再残留默认手套模型。
+
+### 枪械皮肤贴图错乱
+修复了三个原因：
+
+- **旧存档把涂装打到了错误的武器上**：v2.0.0 修正了 XM1014（`25`）、内格夫（`28`）、新星（`35`）的 DefIndex，因此 v1.8.x 面板保存的存档会把这三把枪的涂装存在别的武器的 DefIndex 下。插件以前会照单全收，CS2 就会把该涂装贴到另一把枪的 UV 上，表现为贴图错乱。现在面板会自动识别这次错位并把涂装移回真正所属的武器，其余非法 `(DefIndex, 涂装)` 组合在加载时丢弃；插件端也会独立校验涂装是否属于当前武器。
+- **磨损为 `0` 时无法正常渲染**：新的磨损光谱条允许保存 `0.00`，而部分武器在磨损恰为 `0` 时会回退到原版贴图。面板与插件现在都会把磨损限制在 `≥ 0.001`。
+- **手套刷新会重置武器的模型网格组**：CS2 在应用手套、重建玩家视图模型时会重置随身武器的 `body` bodygroup，导致老模型涂装被画到新版模型上。插件现在会在每次手套刷新、实时热更新之后重新应用所有随身武器（含刀）的 bodygroup。
+
+### 实时热更新不再吞掉宙斯 x27
+`weapon_taser` 位于刀具槽位，原来的实时刷新会把它删掉且不会补发。现在刷新时会跳过电击枪。
+
+### 面板
+- 加载/导入存档时会按当前饰品库校验：会自动修复 v2.0 之前的 XM1014/内格夫/新星 DefIndex 错位，并清理非法的武器↔涂装组合、未知 DefIndex、越界的刀/手套/探员索引、与手套类型不符的涂装。
+- 磨损值不会再低于 `0.001`（包括导入手动修改过的 JSON）。
+
+## 从 v2.0.0 升级
+1. 安装 v2.0.1 面板（或从源码重新构建）。
+2. 打开「设置」点击「一键部署 / 更新 CS2 插件」，部署 v2.0.1 的 `PlayerSkinMod.dll`。
+3. 打开面板按 `Ctrl+S`（或点击「同步至 CS2」）重新保存一次装备，清除旧版面板可能遗留的非法武器↔皮肤组合。
+
+---
+
 # CS2 Skin Forge v2.0.0
 
 A complete architectural overhaul, studio UI redesign, and full CS2 cosmetic sync for Counter-Strike 2 (`-insecure` local play).

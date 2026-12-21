@@ -14,6 +14,15 @@ public static class WeaponService
     private static ulong _nextItemId = 0xF00DCAFE;
     private static bool _skinErrorLogged;
     private static bool _knifeErrorLogged;
+    private static bool _gloveErrorLogged;
+    private static bool _paintErrorLogged;
+
+    /// <summary>
+    /// Lowest wear value the CS2 renderer composites reliably. A fallback wear of
+    /// exactly 0 makes some weapons ignore the paint kit material and fall back to
+    /// the stock texture, which players see as a "broken skin".
+    /// </summary>
+    public const float MinWear = 0.001f;
 
     /// <summary>
     /// Byte signatures for CAttributeList::SetOrAddAttributeValueByName.
@@ -30,20 +39,6 @@ public static class WeaponService
     {
         "55 48 89 E5 41 57 41 56 41 55 49 89 FD 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85",
         "55 48 89 E5 41 57 41 56 49 89 FE 41 55 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85",
-    };
-
-    /// <summary>
-    /// Optional CEconItemView::UpdateItemView signature used to force immediate
-    /// glove material republishing without toggling weapon slots.
-    /// </summary>
-    private static readonly string[] UpdateItemViewSignaturesWindows =
-    {
-        "48 89 54 24 ? 48 89 4C 24 ? 53 57 48 81 EC ? ? ? ?",
-    };
-
-    private static readonly string[] UpdateItemViewSignaturesLinux =
-    {
-        "55 49 89 F0 48 89 E5 41 57 41 56 49 89 FE",
     };
 
     public static MemoryFunctionVoid<nint, string, float>? CreateSetAttributeFunction(ILogger? logger)
@@ -75,30 +70,6 @@ public static class WeaponService
         return null;
     }
 
-    public static MemoryFunctionVoid<nint, nint>? CreateUpdateItemViewFunction(ILogger? logger)
-    {
-        var candidates = RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
-            ? UpdateItemViewSignaturesLinux
-            : UpdateItemViewSignaturesWindows;
-
-        foreach (var signature in candidates)
-        {
-            try
-            {
-                var function = new MemoryFunctionVoid<nint, nint>(signature);
-                if (function.Handle == IntPtr.Zero) continue;
-                logger?.LogInformation($"[PlayerSkinMod] UpdateItemView resolved ({signature})");
-                return function;
-            }
-            catch
-            {
-                // Optional helper; fallback path handles un-matched builds.
-            }
-        }
-
-        return null;
-    }
-
     public static bool IsKnifeDesignerName(string? name) =>
         !string.IsNullOrEmpty(name) && (name.Contains("knife") || name == "weapon_bayonet");
 
@@ -113,6 +84,56 @@ public static class WeaponService
     }
 
     public static float UIntToFloat(uint value) => BitConverter.Int32BitsToSingle((int)value);
+
+    /// <summary>
+    /// Chip the wear back into the range the renderer accepts. Loadouts saved by an
+    /// older panel (or hand-edited JSON) can carry 0, NaN or out-of-range values.
+    /// </summary>
+    public static float ClampWear(float wear)
+    {
+        if (float.IsNaN(wear) || float.IsInfinity(wear)) return 0.01f;
+        if (wear < MinWear) return MinWear;
+        if (wear > 1f) return 1f;
+        return wear;
+    }
+
+    /// <summary>
+    /// A paint kit is only valid for the weapons that actually ship it. Applying a
+    /// kit to a different weapon (e.g. a stale loadout saved by a panel build that
+    /// had XM1014/Negev/Nova defindexes mixed up) makes CS2 draw the kit texture on
+    /// the wrong mesh, which looks exactly like a corrupted texture in game.
+    /// </summary>
+    public static bool IsValidWeaponPaint(ushort defIndex, int paintKit)
+    {
+        if (paintKit <= 0) return false;
+        if (!StaticData.GunPaints.TryGetValue(defIndex, out var paints)) return false;
+        return Array.IndexOf(paints, paintKit) >= 0;
+    }
+
+    public static bool IsValidKnifePaint(int paintKit)
+    {
+        if (paintKit <= 0) return false;
+        return Array.IndexOf(StaticData.KnifePaints, paintKit) >= 0;
+    }
+
+    private static int FirstGlovePaint(ushort defIndex)
+    {
+        foreach (var glove in StaticData.Gloves)
+        {
+            if (glove.DefIndex == defIndex) return glove.PaintKit;
+        }
+        return 0;
+    }
+
+    private static bool IsValidGlovePaint(ushort defIndex, int paintKit)
+    {
+        if (paintKit <= 0) return false;
+        foreach (var glove in StaticData.Gloves)
+        {
+            if (glove.DefIndex == defIndex && glove.PaintKit == paintKit) return true;
+        }
+        return false;
+    }
 
     private static nint[] AttributeListHandles(CEconItemView item) =>
         new[] { item.NetworkedDynamicAttributes.Handle, item.AttributeList.Handle };
@@ -181,18 +202,38 @@ public static class WeaponService
             var item = weapon.AttributeManager?.Item;
             if (item == null) return;
 
+            // Never paint a kit the weapon does not own: the client would composite
+            // that kit over this model's UVs and show a scrambled texture. A stale
+            // loadout is treated as "no paint", so attachments still apply.
+            int appliedPaint = paintKit;
+            if (appliedPaint > 0 && !IsValidWeaponPaint(defIndex, appliedPaint))
+            {
+                if (!_paintErrorLogged)
+                {
+                    _paintErrorLogged = true;
+                    logger?.LogWarning(
+                        $"[PlayerSkinMod] Ignoring paint kit {appliedPaint} for {weapon.DesignerName} " +
+                        $"(defindex {defIndex}): not part of this weapon's paint pool. " +
+                        "The loadout was probably saved by an older panel; re-save it in CS2 Skin Forge.");
+                }
+                appliedPaint = 0;
+            }
+
+            seed = ClampSeed(seed);
+            wear = ClampWear(wear);
+
             item.AttributeList.Attributes.RemoveAll();
             item.NetworkedDynamicAttributes.Attributes.RemoveAll();
             AssignItemId(item);
             if (accountId > 0) item.AccountID = accountId;
 
-            weapon.FallbackPaintKit = paintKit;
+            weapon.FallbackPaintKit = appliedPaint;
             weapon.FallbackSeed = seed;
             weapon.FallbackWear = wear;
 
             foreach (var handle in AttributeListHandles(item))
             {
-                setAttrByName.Invoke(handle, "set item texture prefab", paintKit);
+                setAttrByName.Invoke(handle, "set item texture prefab", appliedPaint);
                 setAttrByName.Invoke(handle, "set item texture seed", (float)seed);
                 setAttrByName.Invoke(handle, "set item texture wear", wear);
             }
@@ -224,9 +265,7 @@ public static class WeaponService
             Utilities.SetStateChanged(weapon, "CEconEntity", "m_flFallbackWear");
             Utilities.SetStateChanged(weapon, "CEconEntity", "m_AttributeManager");
 
-            bool isLegacy = legacyPaints.Contains((defIndex, paintKit));
-            weapon.AcceptInput("SetBodygroup", value: $"body,{(isLegacy ? 1 : 0)}");
-            Utilities.SetStateChanged(weapon, "CBaseModelEntity", "m_CBodyComponent");
+            ApplyWeaponBodygroup(weapon, defIndex, appliedPaint, legacyPaints);
         }
         catch (Exception ex)
         {
@@ -235,6 +274,61 @@ public static class WeaponService
                 _skinErrorLogged = true;
                 logger?.LogError($"[PlayerSkinMod] ApplySkinToWeapon failed: {ex.Message}");
             }
+        }
+    }
+
+    private static int ClampSeed(int seed) => Math.Min(1000, Math.Max(0, seed));
+
+    /// <summary>
+    /// CS2 weapons carry two mesh groups: the current model (0) and the legacy
+    /// model (1) the CS:GO-era paint kits were authored for. The bodygroup must be
+    /// re-applied after any client-side viewmodel refresh, otherwise the skin is
+    /// drawn on the other model's UV layout and looks texture-broken.
+    /// </summary>
+    public static void ApplyWeaponBodygroup(
+        CEconEntity weapon,
+        ushort defIndex,
+        int paintKit,
+        HashSet<(ushort DefIndex, int Paint)> legacyPaints)
+    {
+        bool isLegacy = paintKit > 0 && legacyPaints.Contains((defIndex, paintKit));
+        weapon.AcceptInput("SetBodygroup", value: $"body,{(isLegacy ? 1 : 0)}");
+        Utilities.SetStateChanged(weapon, "CBaseModelEntity", "m_CBodyComponent");
+    }
+
+    /// <summary>
+    /// Re-applies the bodygroup of every carried weapon (and knife) after a glove
+    /// refresh / live reload. CS2 resets mesh groups when the client rebuilds the
+    /// player viewmodel, which is what made legacy-model skins render on the wrong
+    /// mesh after a glove change.
+    /// </summary>
+    public static void ReapplyHeldWeaponBodygroups(
+        CCSPlayerPawn pawn,
+        HashSet<(ushort DefIndex, int Paint)> legacyPaints,
+        ILogger? logger = null)
+    {
+        try
+        {
+            if (pawn == null || !pawn.IsValid) return;
+            var weapons = pawn.WeaponServices?.MyWeapons;
+            if (weapons == null) return;
+
+            foreach (var handle in weapons)
+            {
+                var w = handle.Value;
+                if (w == null || !w.IsValid) continue;
+                var name = w.DesignerName;
+                if (string.IsNullOrEmpty(name) || !name.StartsWith("weapon_")) continue;
+
+                var item = w.AttributeManager?.Item;
+                if (item == null) continue;
+
+                ApplyWeaponBodygroup(w, item.ItemDefinitionIndex, w.FallbackPaintKit, legacyPaints);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning($"[PlayerSkinMod] ReapplyHeldWeaponBodygroups failed: {ex.Message}");
         }
     }
 
@@ -276,10 +370,13 @@ public static class WeaponService
 
                 AssignItemId(item);
 
-                int appliedPaint = Math.Max(0, paintKit);
+                int appliedPaint = paintKit > 0 && IsValidKnifePaint(paintKit) ? paintKit : 0;
+                knifeSeed = ClampSeed(knifeSeed);
+                float wear = ClampWear(knifeWear);
+
                 w.FallbackPaintKit = appliedPaint;
                 w.FallbackSeed = knifeSeed;
-                w.FallbackWear = knifeWear;
+                w.FallbackWear = wear;
                 Utilities.SetStateChanged(w, "CEconEntity", "m_nFallbackPaintKit");
                 Utilities.SetStateChanged(w, "CEconEntity", "m_nFallbackSeed");
                 Utilities.SetStateChanged(w, "CEconEntity", "m_flFallbackWear");
@@ -290,16 +387,16 @@ public static class WeaponService
                     {
                         setAttrByName.Invoke(attrHandle, "set item texture prefab", appliedPaint);
                         setAttrByName.Invoke(attrHandle, "set item texture seed", (float)knifeSeed);
-                        setAttrByName.Invoke(attrHandle, "set item texture wear", knifeWear);
+                        setAttrByName.Invoke(attrHandle, "set item texture wear", wear);
                     }
                 }
 
                 Utilities.SetStateChanged(w, "CEconEntity", "m_AttributeManager");
 
-                bool isLegacy = appliedPaint > 0 && legacyPaints.Contains((defIndex, appliedPaint));
-                w.AcceptInput("SetBodygroup", value: $"body,{(isLegacy ? 1 : 0)}");
-                Utilities.SetStateChanged(w, "CBaseModelEntity", "m_CBodyComponent");
+                ApplyWeaponBodygroup(w, defIndex, appliedPaint, legacyPaints);
 
+                // Changing the subclass swaps the model and animation graph, so let the
+                // client re-select the knife slot once the swap is done.
                 if (typeChanged && player.IsValid)
                     player.ExecuteClientCommand("slot3");
 
@@ -316,77 +413,188 @@ public static class WeaponService
         }
     }
 
+    /// <summary>
+    /// Bodygroup on agent models that switches the built-in hands on and off.
+    /// Choices: 0 thirdperson_default, 1 thirdperson_hide_default_gloves,
+    /// 2 firstperson_default, 3 firstperson_hide_default_gloves.
+    /// </summary>
+    private const string GloveBodygroup = "first_or_third_person";
+
+    private static void SetPawnBodygroup(CCSPlayerPawn pawn, int value)
+    {
+        pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},{value}");
+        Utilities.SetStateChanged(pawn, "CBaseEntity", "m_CBodyComponent");
+    }
+
+    /// <summary>
+    /// Inventory gloves carry the owner's AccountID; gloves the plugin writes never
+    /// set it. A glove item with a defindex but no account is therefore one we set.
+    /// </summary>
+    private static bool IsPluginGlove(CEconItemView item) =>
+        item.ItemDefinitionIndex != 0 && item.AccountID == 0;
+
+    private static void ShowDefaultHands(CCSPlayerPawn pawn, Action<float, Action>? addTimer)
+    {
+        // The built-in hands stay hidden after a plugin glove is removed, so the
+        // bodygroup has to be reset explicitly (and once more after the model refresh).
+        try
+        {
+            if (pawn.IsValid) SetPawnBodygroup(pawn, 0);
+        }
+        catch { /* bodygroup may not exist on this model yet */ }
+
+        Action finish = () =>
+        {
+            try
+            {
+                if (pawn.IsValid) SetPawnBodygroup(pawn, 0);
+            }
+            catch { /* ignore */ }
+        };
+
+        if (addTimer != null) addTimer(0.30f, finish);
+        else Server.NextFrame(finish);
+    }
+
     public static void ApplyGloves(
         CCSPlayerController player,
         CCSPlayerPawn pawn,
         ushort defIndex,
         int paintKit,
         MemoryFunctionVoid<nint, string, float> setAttrByName,
-        MemoryFunctionVoid<nint, nint>? updateItemView = null,
         int seed = 0,
         float wear = 0.01f,
-        Action<float, Action>? addTimer = null)
+        Action<float, Action>? addTimer = null,
+        ILogger? logger = null)
     {
         try
         {
             var item = pawn.EconGloves;
             if (item == null) return;
 
+            // A defindex the schema does not know (stale loadout) or an explicitly
+            // cleared glove means "wear the agent's default hands".
+            if (defIndex > 0 && !StaticData.Gloves.Any(g => g.DefIndex == defIndex))
+            {
+                if (!_gloveErrorLogged)
+                {
+                    _gloveErrorLogged = true;
+                    logger?.LogWarning($"[PlayerSkinMod] Ignoring unknown glove defindex {defIndex}; using default hands.");
+                }
+                defIndex = 0;
+            }
+
+            if (defIndex == 0)
+            {
+                RestoreDefaultGloves(pawn, addTimer);
+                return;
+            }
+
+            int appliedPaint = IsValidGlovePaint(defIndex, paintKit) ? paintKit : FirstGlovePaint(defIndex);
+            seed = ClampSeed(seed);
+            wear = ClampWear(wear);
+
             item.NetworkedDynamicAttributes.Attributes.RemoveAll();
             item.AttributeList.Attributes.RemoveAll();
 
-            item.ItemDefinitionIndex = defIndex;
-            AssignItemId(item);
+            // Current CS2 builds keep the agent's built-in hands in front of the econ
+            // glove. Drop the current viewmodel first, then write the item once the
+            // client has released it, and finish by hiding the default-glove bodygroup
+            // (same sequence the game uses when equipping inventory gloves).
+            player.ExecuteClientCommand("lastinv");
 
-            foreach (var handle in AttributeListHandles(item))
-            {
-                setAttrByName.Invoke(handle, "set item texture prefab", paintKit);
-                setAttrByName.Invoke(handle, "set item texture seed", (float)seed);
-                setAttrByName.Invoke(handle, "set item texture wear", wear);
-            }
-
-            item.Initialized = true;
-            Utilities.SetStateChanged(pawn, "CBaseModelEntity", "m_CBodyComponent");
-
-            bool updatedViaItemView = false;
-            if (updateItemView != null)
+            void ApplyGloveItem()
             {
                 try
                 {
-                    updateItemView.Invoke(item.Handle, IntPtr.Zero);
-                    Utilities.SetStateChanged(player, "CCSPlayerController", "m_pInventoryServices");
-                    updatedViaItemView = true;
+                    if (!player.IsValid || !pawn.IsValid) return;
+
+                    var gloveItem = pawn.EconGloves;
+                    if (gloveItem == null) return;
+
+                    gloveItem.ItemDefinitionIndex = defIndex;
+                    AssignItemId(gloveItem);
+
+                    foreach (var handle in AttributeListHandles(gloveItem))
+                    {
+                        setAttrByName.Invoke(handle, "set item texture prefab", appliedPaint);
+                        setAttrByName.Invoke(handle, "set item texture seed", (float)seed);
+                        setAttrByName.Invoke(handle, "set item texture wear", wear);
+                    }
+
+                    gloveItem.Initialized = true;
+                    Utilities.SetStateChanged(pawn, "CBaseModelEntity", "m_CBodyComponent");
+
+                    player.ExecuteClientCommand("lastinv");
+                    SetPawnBodygroup(pawn, 0);
+
+                    Action showCustomGloves = () =>
+                    {
+                        try
+                        {
+                            if (pawn.IsValid) SetPawnBodygroup(pawn, 1);
+                        }
+                        catch { /* ignore */ }
+                    };
+
+                    if (addTimer != null) addTimer(0.20f, showCustomGloves);
+                    else Server.NextFrame(showCustomGloves);
                 }
-                catch
-                {
-                    updatedViaItemView = false;
-                }
+                catch { /* a respawn may have invalidated the pawn mid-refresh */ }
             }
 
-            if (!updatedViaItemView)
-            {
-                pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,0");
-                if (addTimer != null)
-                {
-                    addTimer(0.2f, () =>
-                    {
-                        if (pawn.IsValid)
-                            pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,1");
-                    });
-                }
-                else
-                {
-                    Server.NextFrame(() =>
-                    {
-                        if (pawn.IsValid)
-                            pawn.AcceptInput("SetBodygroup", value: "first_or_third_person,1");
-                    });
-                }
-            }
+            if (addTimer != null) addTimer(0.08f, ApplyGloveItem);
+            else ApplyGloveItem();
         }
         catch (Exception ex)
         {
+            if (!_gloveErrorLogged)
+            {
+                _gloveErrorLogged = true;
+                logger?.LogWarning($"[PlayerSkinMod] ApplyGloves failed: {ex.Message}");
+            }
             player.PrintToConsole($"[PlayerSkinMod] ApplyGloves error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Drops a glove the plugin applied earlier and shows the agent's own hands.
+    /// The pawn keeps a plugin glove across respawns, so this has to clear the item
+    /// instead of simply skipping the apply.
+    /// </summary>
+    private static void RestoreDefaultGloves(CCSPlayerPawn pawn, Action<float, Action>? addTimer)
+    {
+        try
+        {
+            var item = pawn.EconGloves;
+            if (item == null) return;
+
+            if (IsPluginGlove(item))
+            {
+                item.NetworkedDynamicAttributes.Attributes.RemoveAll();
+                item.AttributeList.Attributes.RemoveAll();
+                item.ItemDefinitionIndex = 0;
+                item.ItemID = 0;
+                item.ItemIDLow = 0;
+                item.ItemIDHigh = 0;
+                item.Initialized = false;
+                Utilities.SetStateChanged(pawn, "CBaseModelEntity", "m_CBodyComponent");
+
+                try
+                {
+                    // Tells the engine the pawn's glove item changed so the client
+                    // re-publishes the model with the inventory/default gloves.
+                    Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
+                }
+                catch { /* older schema builds may not expose this field */ }
+            }
+
+            if (item.ItemDefinitionIndex == 0)
+                ShowDefaultHands(pawn, addTimer);
+        }
+        catch
+        {
+            // Losing the default-hands pass is cosmetic; never break the spawn path.
         }
     }
 
@@ -438,6 +646,9 @@ public static class WeaponService
                 var dname = w.DesignerName;
                 if (string.IsNullOrEmpty(dname) || !dname.StartsWith("weapon_")) continue;
                 if (IsKnifeDesignerName(dname)) continue;
+                // The Zeus lives in the knife gear slot; killing it here would never
+                // give it back (CS2 does not re-add the taser like a normal gun).
+                if (dname == "weapon_taser") continue;
 
                 ushort defIndex = w.AttributeManager?.Item?.ItemDefinitionIndex ?? 0;
                 if (!StaticData.WeaponDesignerByDefIndex.TryGetValue(defIndex, out var canonicalName))
@@ -453,7 +664,7 @@ public static class WeaponService
 
             addTimer(0.15f, () =>
             {
-                if (!player.IsValid || !player.PawnIsAlive || pawn.IsValid == false) return;
+                if (!player.IsValid || !player.PawnIsAlive || !pawn.IsValid) return;
                 foreach (var (designerName, clip1, reserve) in toRestore)
                 {
                     try
